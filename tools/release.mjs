@@ -60,16 +60,23 @@ export function publicationPlan(info, tagCommit, release) {
     publish: release === null || release.draft, alreadyPublished: release !== null && !release.draft }
 }
 
-export function assertReleaseSource(context, commit, dirty) {
-  if (context.GITHUB_REPOSITORY !== repository || context.GITHUB_REF !== 'refs/heads/main' || context.GITHUB_SHA !== commit)
-    throw new Error('Release must run for the exact main checkout in the canonical repository')
+/** main releases the newest line; `release/<major>.<minor>` patches an older line its consumers still pin, and only versions on it. */
+export function releaseLine(ref, version) {
+  if (ref === 'refs/heads/main') return 'main'
+  const line = /^refs\/heads\/release\/(\d+\.\d+)$/u.exec(ref ?? '')?.[1]
+  return line && typeof version === 'string' && version.startsWith(`${line}.`) ? line : null
+}
+
+export function assertReleaseSource(context, commit, dirty, version) {
+  if (context.GITHUB_REPOSITORY !== repository || !releaseLine(context.GITHUB_REF, version) || context.GITHUB_SHA !== commit)
+    throw new Error('Release must run for the exact main (or matching release-line) checkout in the canonical repository')
   if (dirty) throw new Error('Tracked source changed after checkout')
 }
 
 function checkedSource() {
-  const commit = command('git', ['rev-parse', 'HEAD'])
-  assertReleaseSource(process.env, commit, command('git', ['status', '--porcelain', '--untracked-files=no']))
-  return { manifest: JSON.parse(readFileSync('package.json', 'utf8')), commit }
+  const commit = command('git', ['rev-parse', 'HEAD']), manifest = JSON.parse(readFileSync('package.json', 'utf8'))
+  assertReleaseSource(process.env, commit, command('git', ['status', '--porcelain', '--untracked-files=no']), manifest.version)
+  return { manifest, commit }
 }
 
 function stage(directory, source) {
@@ -131,6 +138,8 @@ function releaseState(info) {
 }
 
 function publish(directory, info) {
+  // A patch to an older line never becomes the release `gh release view` and the README's install command pick.
+  const latest = process.env.GITHUB_REF === 'refs/heads/main' ? [] : ['--latest=false']
   const current = releaseState(info), plan = publicationPlan(info, current.tagCommit, current.release)
   if (plan.alreadyPublished) return { status: 'already-published', ...info }
   if (plan.createTag) api('git/refs', ['--method', 'POST', '-f', `ref=refs/tags/${info.tag}`, '-f', `sha=${info.commit}`])
@@ -138,12 +147,12 @@ function publish(directory, info) {
     const notes = join(directory, 'notes.md')
     writeFileSync(notes, `Qualified package from source commit ${info.commit}.\n\nArchive SHA256: \`${info.sha256}\`.\n\nThe frozen dependency install, native build, typecheck, tests and pack completed before publication.\n`)
     command('gh', ['release', 'create', info.tag, '--repo', repository, '--verify-tag', '--draft', '--target', info.commit,
-      '--title', `Agent Record ${info.version}`, '--notes-file', notes])
+      '--title', `Agent Record ${info.version}`, '--notes-file', notes, ...latest])
   }
   if (plan.upload.length) command('gh', ['release', 'upload', info.tag, '--repo', repository, ...plan.upload.map((name) => join(directory, name))])
   const uploaded = releaseState(info), ready = publicationPlan(info, uploaded.tagCommit, uploaded.release)
   if (ready.createTag || ready.createDraft || ready.upload.length) throw new Error('Release assets are not complete')
-  if (ready.publish) command('gh', ['release', 'edit', info.tag, '--repo', repository, '--verify-tag', '--draft=false'])
+  if (ready.publish) command('gh', ['release', 'edit', info.tag, '--repo', repository, '--verify-tag', '--draft=false', ...latest])
   const finished = releaseState(info), done = publicationPlan(info, finished.tagCommit, finished.release)
   if (!done.alreadyPublished) throw new Error('Release publication was not confirmed')
   return { status: 'published', ...info }
