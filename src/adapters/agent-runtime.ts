@@ -36,6 +36,7 @@
  */
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
+import { zstdDecompressSync } from 'node:zlib'
 import { recordSchema, type RecordNode } from '../record.js'
 import { anchorId, ID_SCHEME } from '../anchor.js'
 import { bridgeStreams, readBridgeStream, readRootStream, type BridgeStream } from './bridge.js'
@@ -565,7 +566,7 @@ export class Ingest {
   readLiveStream(node: NodeDraft, reason = 'live-stream-until-settled') {
     const dir = `${LIVE_STREAM}/${encodeURIComponent(node.id)}`
     let produced = 0
-    for (const rel of filesUnder(this.runDir, dir, '.jsonl')) {
+    for (const rel of this.liveStreamFiles(dir)) {
       const entry = this.file(rel)
       if (!this.claim(entry.sha256, node.id, rel)) continue
       this.fileSource(rel)
@@ -580,6 +581,25 @@ export class Ingest {
     if (!produced) return false
     node.capture = { channel: 'live', status: 'lossy', reason }
     return true
+  }
+
+  /** A node's stream files. Discovery keeps a finished one as `<execution>.jsonl.zst`, one zstd frame of the same bytes; it is
+   *  read as that plain file (its source, digest and lines), and a plain file beside it wins, as after a crash mid-replacement.
+   *  The frame's own bytes still answer to the snapshot manifest. */
+  liveStreamFiles(dir: string) {
+    const names = filesUnder(this.runDir, dir, '')
+    const present = new Set(names)
+    return names.flatMap((rel) => {
+      if (rel.endsWith('.jsonl')) return [rel]
+      if (!rel.endsWith('.jsonl.zst') || present.has(rel.slice(0, -4))) return []
+      const plain = rel.slice(0, -4), abs = join(this.runDir, plain)
+      if (!this.fileCache.has(abs)) {
+        const bytes = zstdDecompressSync(this.file(rel).bytes)
+        let text: string | undefined
+        this.fileCache.set(abs, { bytes, sha256: sha(bytes), get text() { return (text ??= bytes.toString('utf8')) } })
+      }
+      return [plain]
+    })
   }
 
   // ----- channel 4: output blob parts -----

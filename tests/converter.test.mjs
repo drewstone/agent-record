@@ -7,6 +7,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdir
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { zstdCompressSync } from 'node:zlib'
 import test from 'node:test'
 import { createFileCache, ingestBundle, ingestRun, readOpenCodeUsage } from '../dist/agent-runtime.js'
 
@@ -253,6 +254,24 @@ test('a file cache shared across conversions never changes the record, and a cha
   const again = ingestRun(run, { ...options, files })
   assert.equal(again.json, ingestRun(run, options).json)
   assert.ok(again.record.events.some((event) => event.detail.publicText === 'Continue.'))
+})
+
+test('a finished live stream kept as one zstd frame reads as the plain stream, and the plain file wins when both exist', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'converter-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const { run, native } = writeNativeRun(root, { live: true })
+  const options = { runId: 'run-n', native }
+  const plain = ingestRun(run, options).json
+  assert.equal(JSON.parse(plain).nodes.find((node) => node.id === 'run-n:s0').capture.channel, 'live')
+  const live = join(run, `evidence/live-stream/${encodeURIComponent('run-n:s0')}/exec.jsonl`)
+  const bytes = readFileSync(live)
+  // A crash between Discovery's rename and unlink leaves both copies; the plain one is read.
+  writeFileSync(`${live}.zst`, zstdCompressSync(Buffer.from('{"id":"x","type":"not the stream"}\n')))
+  assert.equal(ingestRun(run, options).json, plain)
+  writeFileSync(`${live}.zst`, zstdCompressSync(bytes))
+  rmSync(live)
+  assert.equal(ingestRun(run, options).json, plain)
+  assert.equal(ingestRun(run, { ...options, files: createFileCache() }).json, plain)
 })
 
 test('a metered journal window becomes scoped usage the usage view can chart cumulatively', (t) => {
