@@ -20,6 +20,11 @@ test('publication source must be the clean canonical main checkout at the workfl
   const context = { GITHUB_REPOSITORY: info.repository, GITHUB_REF: 'refs/heads/main', GITHUB_SHA: commit }
   assert.doesNotThrow(() => assertReleaseSource(context, commit, ''))
   assert.throws(() => assertReleaseSource({ ...context, GITHUB_REF: 'refs/heads/feature' }, commit, ''), /exact main/)
+  const line = { ...context, GITHUB_REF: 'refs/heads/release/3.0' }
+  assert.doesNotThrow(() => assertReleaseSource(line, commit, '', '3.0.10'))
+  assert.throws(() => assertReleaseSource(line, commit, '', '3.1.0'), /exact main/)
+  assert.throws(() => assertReleaseSource(line, commit, ''), /exact main/)
+  assert.throws(() => assertReleaseSource({ ...context, GITHUB_REF: 'refs/heads/release/3.0-x' }, commit, '', '3.0.10'), /exact main/)
   assert.throws(() => assertReleaseSource({ ...context, GITHUB_REPOSITORY: 'other/agent-record' }, commit, ''), /canonical/)
   assert.throws(() => assertReleaseSource(context, 'c'.repeat(40), ''), /exact main/)
   assert.throws(() => assertReleaseSource(context, commit, ' M package.json'), /Tracked source/)
