@@ -29,6 +29,10 @@ test('the August 5 publication links its recorded result messages and keeps the 
   const story = recordStory(record)
   assert.equal(story.steps.length, 400)
   assert.equal(story.steps.filter(step => step.resultEventId).length, 399)
+  const callWithTimeout = record.events.find(event => event.id === '3236b35c-50').detail.publicToolCalls[0]
+  const timed = story.steps.find(step => step.callEventId === '3236b35c-50')
+  assert.equal(JSON.parse(callWithTimeout.input).timeout, 600)
+  assert.deepEqual(JSON.parse(timed.input), JSON.parse(callWithTimeout.input))
   for (const [callId, resultId] of [['192d4a0a-91', '192d4a0a-92'], ['465e1fd1-65', '465e1fd1-66']]) {
     const result = record.events.find(event => event.id === resultId)
     assert.equal(result.kind, 'message')
