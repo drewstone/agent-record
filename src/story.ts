@@ -557,9 +557,9 @@ function makeStep(event: RecordEvent, callId: string, i: number, calls: number, 
   else if (subject?.kind === 'url') described = { action: 'Fetched', object: subject.text, objectMono: true }
   // Published arguments beyond the object are shown whole; an object alone says everything already.
   let shown: string | undefined
-  if (input !== undefined && !described.command) {
+  if (input !== undefined) {
     const format = textFormat(input, true)
-    if (format !== 'json') shown = input
+    if (format !== 'json') shown = described.command ? undefined : input
     else {
       const value = (() => { try { return JSON.parse(input) as unknown } catch { return undefined } })()
       const rest = value && typeof value === 'object' && !Array.isArray(value) && subject ? Object.keys(value).filter((key) => key !== subject.key) : ['all']
