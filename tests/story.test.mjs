@@ -8,6 +8,8 @@ import { gunzipSync } from 'node:zlib'
 import test from 'node:test'
 import { parseRecord } from '../dist/record.js'
 import { recordStory } from '../dist/story.js'
+import { fromResearchPublication } from '../dist/research-publication.js'
+import { readPublication } from '../examples/react/publications.ts'
 
 const fixture = (name) => parseRecord(JSON.parse(gunzipSync(readFileSync(new URL(`./fixtures/${name}.json.gz`, import.meta.url))).toString('utf8')))
 const ucs = recordStory(fixture('research-math-20261003system4'))
@@ -21,6 +23,21 @@ const shown = (story) => [
   ...story.turningPoints.flatMap((point) => [point.title, point.excerpt]),
   ...story.steps.map((step) => step.action),
 ].filter(Boolean).join('\n')
+
+test('the August 5 publication links its recorded result messages and keeps the missing return absent', async () => {
+  const record = fromResearchPublication(JSON.parse(await readPublication('ftqc-zips-2026-08-05-r1')))
+  const story = recordStory(record)
+  assert.equal(story.steps.length, 400)
+  assert.equal(story.steps.filter(step => step.resultEventId).length, 399)
+  for (const [callId, resultId] of [['192d4a0a-91', '192d4a0a-92'], ['465e1fd1-65', '465e1fd1-66']]) {
+    const result = record.events.find(event => event.id === resultId)
+    assert.equal(result.kind, 'message')
+    assert.equal(result.detail.role, 'toolResult')
+    const step = story.steps.find(candidate => candidate.callEventId === callId)
+    assert.equal(step.resultEventId, result.id)
+    assert.equal(step.output, result.detail.publicText)
+  }
+})
 
 test('the UCS header carries its metered cost once, its tokens and its recorded outcome', () => {
   const { summary } = ucs

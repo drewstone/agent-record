@@ -393,6 +393,11 @@ export function recordStory(record: RunRecord): RecordStory {
   return story
 }
 
+/** Older publications retain provider results as messages with an explicit toolResult role. */
+function isToolResult(event: RecordEvent): boolean {
+  return event.kind === 'tool-result' || (event.kind === 'message' && event.detail.role === 'toolResult')
+}
+
 function build(record: RunRecord): RecordStory {
   const byId = new Map(record.nodes.map((node) => [node.id, node]))
   // A session proven to be an agent's is that agent; a finding node holds recorded findings, never steps.
@@ -404,7 +409,7 @@ function build(record: RunRecord): RecordStory {
   // session, not across a run, so two agents' calls with one id never share a result.
   const results = new Map<string, RecordEvent[]>()
   for (const { event } of events) {
-    if (event.kind !== 'tool-result' || event.detail.toolCallId === undefined) continue
+    if (!isToolResult(event) || event.detail.toolCallId === undefined) continue
     const key = `${event.node}\0${event.detail.toolCallId}`
     const list = results.get(key)
     if (list) list.push(event)
@@ -444,11 +449,11 @@ function build(record: RunRecord): RecordStory {
         steps.push(step)
         items.push({ type: 'step', node, at, exact, step })
       })
-    } else if (d.publicText && event.kind !== 'tool-result' && (d.role === 'user' || readCheck(d.check))) {
+    } else if (d.publicText && !isToolResult(event) && (d.role === 'user' || readCheck(d.check))) {
       // Text given to the agent (`role: 'user'`), or an outside check's verdict delivered to it.
       const check = readCheck(d.check)
       items.push({ type: 'input', id: event.id, node, at, exact, text: d.publicText, ...(note ? { note } : {}), ...(check ? { check } : {}) })
-    } else if (d.publicText && event.kind !== 'tool-result' && (event.category === 'lifecycle' || d.isError)) {
+    } else if (d.publicText && !isToolResult(event) && (event.category === 'lifecycle' || d.isError)) {
       // Any other text the record keeps about an agent, e.g. a reason, under the record's own label for the event.
       items.push({ type: 'note', id: event.id, node, at, exact, text: `${cap(words(event.label))}: ${firstSentence(d.publicText)}`, tone: d.isError ? 'error' : 'muted' })
     }
