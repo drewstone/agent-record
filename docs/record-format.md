@@ -83,6 +83,21 @@ Several distinct calls in the same session sharing an ID are ambiguous and stay 
 Call IDs may be reused in other sessions or runs.
 The viewer does not pair them across those boundaries.
 
+### Shared native sessions
+
+`fromHarnessSessions` reads actions once from the shared reader’s `toolCalls`.
+A timed call keeps its event ID and becomes an assistant message with one entry in `publicToolCalls`.
+Arguments use the original text when available, then the recorded structured input.
+Only a recorded reply produces a separate `tool-result` event.
+An event using its partner’s clock has `atBasis: 'carried'`.
+Messages and actions explicitly marked as inherited by a fork stay on the record as `context` with `detail.inherited` set to true.
+They do not count toward the fork’s work.
+
+`recordStory` also reads earlier `harness-sessions` captures where a single `tool-call` event kept both the input and the outcome.
+In that case the call and result link to the same event.
+Those files lack provenance for copied history and may omit structured arguments.
+Regenerate from retained sessions to recover those fields.
+
 ## Linked evidence
 
 Optional `artifacts`, `claims`, `verdicts`, `publications`, and `profileVersions` arrays describe one record without changing its existing nodes or events. A claim key is the pair `{pageSha256, claimId}`; a verdict's `subject` and a publication's `cites` use that same pair. Verdicts name an existing reviewer session node. Artifacts and profile versions may name an existing author node or event. Profile versions use `sha256:<hex>` digests and recorded parent digests. Omit a relation whose identifier was not recorded; do not join by title, timestamp, model or similar text.
