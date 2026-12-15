@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import type { Ingest, NodeDraft } from './agent-runtime.js'
+import { toolReply } from './part-events.js'
 import { categoryOf, hexOf, isoAt, num, pointerOf, sha, toolObservation, str, type Json, type SessionReader } from './harness-reader.js'
 
 interface NativeStore { rel: string; abs: string; sessionIds: string[]; usageSessionIds: string[] }
@@ -232,18 +233,18 @@ function projectOpenCode(ingest: Ingest, node: NodeDraft, doc: Json, rel: string
       const start = isoAt(state.time?.start) ?? at
       const end = isoAt(state.time?.end)
       const category = categoryOf(str(data.tool), state.input)
-      const settled = state.status === 'completed' || state.status === 'error'
+      const reply = toolReply(state)
       ingest.emit({
         node: node.id,
         at: start,
         kind: 'message',
         category,
         label: `assistant · ${str(data.tool)}`,
-        source: settled ? { ...source, item: 0 } : source,
+        source: reply ? { ...source, item: 0 } : source,
         detail: { role: 'assistant', ...native, publicToolCalls: [{ id: str(data.callID || part.id), name: str(data.tool), ...ingest.shown('input', JSON.stringify(state.input ?? {}), full) }] },
       })
       lastOfMessage.set(part.message_id, ingest.events.at(-1)!)
-      if (settled)
+      if (reply)
         ingest.emit({
           node: node.id,
           at: end ?? start,
@@ -255,8 +256,8 @@ function projectOpenCode(ingest: Ingest, node: NodeDraft, doc: Json, rel: string
             role: 'toolResult',
             ...native,
             toolCallId: str(data.callID || part.id),
-            isError: state.status === 'error',
-            ...ingest.shown('publicText', state.status === 'error' ? str(state.error) : str(state.output), full),
+            isError: reply.failed,
+            ...ingest.shown('publicText', str(state[reply.field]), full),
             ...(end && state.time?.start ? { durationMs: Math.max(0, Number(state.time.end) - Number(state.time.start)) } : {}),
           },
         })

@@ -26,3 +26,28 @@ test('public native projection keeps scoped final state, user input and honest s
   const anchoredRows = rows.map(row => ({ ...row, source: { path: 'capture/actual.jsonl', line: 17, sha256: 'a'.repeat(64) } }))
   assert.ok(projectPartEvents(node, anchoredRows).every(event => event.source?.line === 17 && event.source?.sha256 === 'a'.repeat(64)))
 })
+
+test('a failed native update settles the running call once, even after a replay overlap', () => {
+  const pending = rows.find(row => row.seq === 2)
+  const terminal = structuredClone(rows.find(row => row.seq === 3))
+  const state = terminal.data.part.state
+  state.status = 'failed'
+  state.output = 'earlier command output'
+  const [open] = projectPartEvents(node, [pending])
+  const events = projectPartEvents(node, [pending, terminal, terminal])
+  assert.equal(events.length, 2)
+  const [call, reply] = events
+  assert.equal(call.id, open.id)
+  assert.equal(call.detail.streamSeq, pending.seq)
+  assert.equal(reply.kind, 'tool-result')
+  assert.equal(reply.detail.toolCallId, call.detail.publicToolCalls[0].id)
+  assert.equal(reply.detail.streamSeq, terminal.seq)
+  assert.equal(reply.detail.isError, true)
+  assert.equal(reply.detail.publicText, state.error)
+  assert.equal(reply.at, new Date(state.time.end).toISOString())
+  assert.equal(reply.detail.durationMs, state.time.end - state.time.start)
+  delete state.error
+  assert.equal(projectPartEvents(node, [terminal])[1].detail.publicText, state.output)
+  state.status = 'running'
+  assert.equal(projectPartEvents(node, [terminal]).length, 1, 'output alone does not finish a tool')
+})

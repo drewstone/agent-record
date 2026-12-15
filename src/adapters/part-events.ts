@@ -38,6 +38,15 @@ type Draft = { firstSeq?: number; frame: NativeFrame; at?: string; kind: string;
 type Seen = { part: Json; frame: NativeFrame; firstMs: number | null; firstSeq?: number }
 const content = (path: (string | number)[], value: Json, text?: string): Content => ({ path, value, text })
 
+// Runtime's sandbox-executor-output preserves the native status on a failed
+// tool. Keep the selected field so a clipped reply still opens its source.
+const terminalFailure = /^(error|errored|failed|failure|cancelled|canceled|timeout|timed_out)$/i
+export function toolReply(state: Json): { failed: boolean; field: 'output' | 'error' | 'message' } | undefined {
+  if (state?.status === 'completed') return { failed: false, field: 'output' }
+  if (typeof state?.status !== 'string' || !terminalFailure.test(state.status)) return
+  return { failed: true, field: state.error != null ? 'error' : state.message != null ? 'message' : 'output' }
+}
+
 /** Collapse updates by native identity, keeping the final frame and its first recorded clock. */
 function collect(node: Json, frames: Iterable<NativeFrame>) {
   const roles = new Map<string, string>(), parts = new Map<string, Seen>(), codex = new Map<string, Seen>()
@@ -83,11 +92,11 @@ function partDrafts(node: Json, seen: Seen, roles: Map<string, string>, category
       detail: { role, nativeRecordId: id, [part.type === 'text' ? 'publicText' : 'reasoning']: text, ...(part.time?.start ? {} : { atBasis: 'carried' }) } }] : []
   }
   if (part.type !== 'tool') return []
-  const state = part.state ?? {}, name = str(part.tool), settled = state.status === 'completed' || state.status === 'error'
-  const started = num(state.time?.start), start = started ?? firstMs, end = num(state.time?.end), field = state.status === 'error' ? 'error' : 'output'
+  const state = part.state ?? {}, name = str(part.tool), reply = toolReply(state)
+  const started = num(state.time?.start), start = started ?? firstMs, end = num(state.time?.end)
   // A duration is the part's own start and end; the clock of the frame that first showed the part measures nothing.
-  return toolDrafts(frame, at, name, str(part.callID || id), id, content(['data', 'part', 'state', 'input'], state.input ?? {}), settled && at ? content(['data', 'part', 'state', field], state[field]) : undefined,
-    { category: categoryOf?.(name, state.input) ?? 'other', error: state.status === 'error', marked: settled, end: isoAt(end ?? start ?? undefined) ?? node.start,
+  return toolDrafts(frame, at, name, str(part.callID || id), id, content(['data', 'part', 'state', 'input'], state.input ?? {}), reply && at ? content(['data', 'part', 'state', reply.field], state[reply.field]) : undefined,
+    { category: categoryOf?.(name, state.input) ?? 'other', error: reply?.failed ?? false, marked: !!reply, end: isoAt(end ?? start ?? undefined) ?? node.start,
       ...(end !== undefined && started !== undefined ? { duration: Math.max(0, end - started) } : {}) })
 }
 
