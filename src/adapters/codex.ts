@@ -1,5 +1,6 @@
 /** Codex rollout files (`.codex/sessions/**\/*.jsonl`): every timestamped line becomes one event. */
 import { basename } from 'node:path'
+import { codexOutcome } from './codex-outcome.js'
 import type { Ingest, NodeDraft } from './agent-runtime.js'
 import { categoryOf, isoAt, num, readLines, str, type Json, type SessionFile, type SessionReader } from './harness-reader.js'
 
@@ -13,6 +14,7 @@ export const readCodexBundle: SessionReader = (main, session) => {
 
 /** One Codex rollout: every timestamped line inside its window becomes one event (one per tool call item). */
 function readCodex(ingest: Ingest, node: NodeDraft, file: SessionFile) {
+  const names = new Map<string, string | undefined>()
   const counts = readLines(ingest, node, file, {
     at: (value) => isoAt(value.timestamp),
     line({ value, at, source, full, emit }) {
@@ -45,13 +47,17 @@ function readCodex(ingest: Ingest, node: NodeDraft, file: SessionFile) {
             }
           : null
       if (call) {
+        if (call.id) names.set(call.id, names.has(call.id) ? undefined : call.name)
         emit({ kind: 'message', category: categoryOf(call.name, call.input), label: `assistant · ${call.name}`, detail: { role: 'assistant', publicToolCalls: [{ id: call.id, name: call.name, ...ingest.shown('input', call.input, full) }] } })
         return
       }
       if (value.type === 'response_item' && (payload.type === 'function_call_output' || payload.type === 'custom_tool_call_output')) {
-        const output = payload.output
+        const output = payload.output, toolCallId = str(payload.call_id)
+        const outcome = codexOutcome(names.get(toolCallId), output)
+        names.delete(toolCallId)
         const body = typeof output === 'string' ? output : typeof output?.content === 'string' ? output.content : JSON.stringify(output ?? null)
-        emit({ kind: 'tool-result', category: 'other', label: 'tool result', detail: { role: 'toolResult', toolCallId: str(payload.call_id), isError: output?.success === false, ...ingest.shown('publicText', body, full) } })
+        emit({ kind: 'tool-result', category: 'other', label: 'tool result',
+          detail: { role: 'toolResult', toolCallId, ...outcome, ...ingest.shown('publicText', body, full) } })
         return
       }
       if (value.type === 'event_msg' && payload.type === 'token_count' && payload.info?.last_token_usage) {
