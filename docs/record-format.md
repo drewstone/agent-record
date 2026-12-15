@@ -198,14 +198,14 @@ Exit code 2 means the directory is unreadable; 3 means the record would exceed 1
 Every `spawned` ID in `spawn-journal.jsonl` is an agent node, and its parent is the ID without its last `:sN` segment.
 Each node's conversation comes from the first channel that holds it:
 
-0. `live`: only while the node has not settled, its Sandbox session events recorded so far, one JSON line per event under `evidence/live-stream/<encodeURIComponent(node id)>/`. The final state of each part id is shown, as for `part` below. Once the node settles its native session is read instead, so a turn is never shown from both.
+0. `live` reads Sandbox session events from `evidence/live-stream/<encodeURIComponent(node id)>/`, one JSON line per event. It follows the same item rules as `part` below. After settlement the native session takes precedence.
 1. `native`: each Claude Code main session file, read from its longest stored copy. A session file is append-only, so every copy is a prefix of the same bytes. The copies are:
    - a retained harness transcript archive, extracted under `--native/<64-hex archive digest>/` and checked against the manifest's SHA-256;
    - the node's latest capture in `evidence/native-index.jsonl` (`disco.native-capture.v1`), whose archive is extracted under the same cache.
 2. `oc`: OpenCode `native-trajectory.json`.
 3. `pi`: `trace/pi-sessions/**`, joined to the node whose spawned task digest equals the SHA-256 of the session's first user text as a JSON string.
 4. `bridge`: a retained cli-bridge export under `trace/bridge-sessions/`, joined to the node whose `materialized` receipt names the bridge session ID.
-5. `part`: the node's output blobs, collapsed to the final state of each part ID; Codex command items and Kimi tool results included.
+5. `part` reads the node's output blobs, including Codex command items and Kimi tool results. Each native part normally contributes its final snapshot. Some producers reuse a text ID after a tool. If a new tool appeared in the same session and the next nonempty text no longer extends the old snapshot, the reader keeps both items. A continuing prefix or a revised snapshot within the same stretch still yields a single message. Each item points to its own final source frame.
 6. `root` reads `root-stream.jsonl` in file order. Each attempt starts new text blocks and pairs replies with its own calls. An identical prefix of the preceding attempt is dropped only through the last point where every call has a reply. A gap records this decision. An explicit status or process exit takes precedence over an error field inside a tool's payload.
 7. `journal`: lifecycle events only.
 
