@@ -422,6 +422,7 @@ function build(record: RunRecord): RecordStory {
   const firstAt = new Map<string, number>(), lastAt = new Map<string, number>(), failed = new Set<string>()
   for (const { event, at } of events) {
     const d = event.detail, raw = byId.get(event.node), node = agentOf(event.node), exact = d.atBasis === undefined
+    if (event.kind === 'context' && d.inherited === true) continue
     if (raw?.kind === 'finding' || event.kind === 'finding-record') {
       const title = typeof d.title === 'string' && d.title.trim() ? d.title.trim() : d.recordedClaim ? firstSentence(d.recordedClaim) : event.label
       findings.push({ id: event.id, at, node, title: plainText(title) })
@@ -449,6 +450,15 @@ function build(record: RunRecord): RecordStory {
         steps.push(step)
         items.push({ type: 'step', node, at, exact, step })
       })
+    } else if (event.kind === 'tool-call' && raw?.capture?.channel === 'harness-sessions' && d.toolCallId !== undefined) {
+      // Earlier shared-session records put both sides on one event. Keep both links
+      // on that event and never treat a pending or interrupted call as a reply.
+      const result = d.responseStatus === 'completed' || d.responseStatus === 'error'
+        ? { id: event.id, detail: { isError: d.responseStatus === 'error', publicText: typeof d.resultText === 'string' ? d.resultText : undefined } }
+        : undefined
+      const step = makeStep(event, d.toolCallId, 0, 1, d.toolNames?.[0] ?? event.label, d.publicText, note, result, node, at, exact)
+      steps.push(step)
+      items.push({ type: 'step', node, at, exact, step })
     } else if (d.publicText && !isToolResult(event) && (d.role === 'user' || readCheck(d.check))) {
       // Text given to the agent (`role: 'user'`), or an outside check's verdict delivered to it.
       const check = readCheck(d.check)
@@ -542,7 +552,7 @@ function group<T>(list: T[], key: (item: T) => string): Map<string, T[]> {
 }
 
 function makeStep(event: RecordEvent, callId: string, i: number, calls: number, name: string, input: string | undefined, inputNote: string | undefined,
-  result: RecordEvent | undefined, node: string, at: number, exact: boolean): RecordStep {
+  result: Pick<RecordEvent, 'id' | 'detail'> | undefined, node: string, at: number, exact: boolean): RecordStep {
   const { tool, server } = splitTool(name)
   const known = CATEGORY[event.category]
   const kind = known?.kind ?? 'other', phrase = known?.phrase ?? `Used ${tool}`

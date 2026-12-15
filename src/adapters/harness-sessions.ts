@@ -9,7 +9,7 @@ import { readFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { ADAPTER_VERSION, Ingest, RunUnreadableError, SnapshotMismatchError, blankNode, finishRecord, verifySnapshot, type IngestOptions, type NodeDraft } from './agent-runtime.js'
 import { ID_SCHEME } from '../anchor.js'
-import { filesUnder, isoAt, num, sha, splitLines, str, type Json, type Line, type SessionReader, type WorkflowAgents } from './harness-reader.js'
+import { categoryOf, filesUnder, isoAt, num, sha, splitLines, str, type Json, type Line, type SessionReader, type WorkflowAgents } from './harness-reader.js'
 import { readClaudeBundle } from './claude.js'
 import { readCodexBundle } from './codex.js'
 import { readOpenCodeBundle } from './opencode.js'
@@ -44,6 +44,9 @@ const instant = (value: string | null | undefined): string | null => {
 }
 const textOf = (parts: HarnessSession['messages'][number]['parts']) =>
   parts.filter((part): part is Extract<typeof part, { type: 'text' }> => part.type === 'text').map((part) => part.text).join('\n')
+
+// Newer shared readers explicitly mark the history a fork copied from its parent.
+const inherited = (item: object) => 'inherited' in item && item.inherited === true
 
 /** One browser-renderable record from sessions already read by the shared package. */
 export function fromHarnessSessions(sessions: readonly HarnessSession[], options: SessionProjectionOptions): RunRecord {
@@ -108,23 +111,41 @@ export function fromHarnessSessions(sessions: readonly HarnessSession[], options
       }
       const eventId = eventKey(id, 'message', message.id)
       const body = textOf(message.parts)
-      events.push({ id: eventId, node: id, at, kind: 'message', category: 'other', label: message.role, source: null,
-        detail: { role: message.role, ...(body ? { publicText: body } : {}), nativeMessageId: message.id, actor: message.actor, modelCallId: message.modelCallId } })
+      const copied = inherited(message)
+      events.push({ id: eventId, node: id, at, kind: copied ? 'context' : 'message', category: 'other', label: message.role, source: null,
+        detail: { ...(copied ? { inherited: true } : {}), role: message.role, ...(body ? { publicText: body } : {}),
+          nativeMessageId: message.id, actor: message.actor, modelCallId: message.modelCallId } })
       for (const [index, part] of message.parts.entries()) if (part.type === 'attachment')
         artifacts.push({ id: `${eventId}:attachment:${index}`, kind: part.mediaType, title: part.ref, sessionNodeId: id, eventId })
     }
+    // Message parts are references. The shared reader supplies the actual calls once,
+    // including calls whose harness supplied no corresponding message part.
     for (const call of session.toolCalls) {
-      const at = instant(call.startedAt ?? call.endedAt)
+      const start = instant(call.startedAt)
+      const end = instant(call.result?.at) ?? instant(call.endedAt)
+      const at = start ?? end
       if (!at) {
         gaps.push({ nodeId: id, code: 'tool-untimed', detail: `Tool call ${call.id} has no recorded time` })
         continue
       }
-      events.push({ id: eventKey(id, 'tool', call.id), node: id, at, kind: 'tool-call', category: 'other', label: call.name, source: null,
-        detail: { toolCallId: call.id, toolNames: [call.name], isError: call.status === 'error', responseStatus: call.status,
-          ...(call.inputText ? { publicText: call.inputText } : {}),
-          ...(call.result?.text ? { resultText: call.result.text } : {}) } })
+      const copied = inherited(call)
+      const base = { node: id, category: categoryOf(call.name, call.input), source: null }
+      const input = call.inputText ?? (call.input == null ? undefined : str(call.input))
+      events.push({ ...base, id: eventKey(id, 'tool', call.id), at, kind: copied ? 'context' : 'message', label: `assistant · ${call.name}`,
+        detail: { role: 'assistant', nativeMessageId: call.messageId, responseStatus: call.status,
+          ...(copied ? { inherited: true } : {}), ...(start ? {} : { atBasis: 'carried' }),
+          publicToolCalls: [{ id: call.id, name: call.name, ...(input !== undefined ? { input } : {}) }] } })
+      if (!call.result) continue
+      const durationMs = start && end ? Date.parse(end) - Date.parse(start) : undefined
+      events.push({ ...base, id: eventKey(id, 'result', call.id), at: end ?? at, kind: copied ? 'context' : 'tool-result', label: `tool result · ${call.name}`,
+        detail: { role: 'toolResult', toolCallId: call.id, isError: call.result.isError,
+          ...(copied ? { inherited: true } : {}), ...(end ? {} : { atBasis: 'carried' }),
+          ...(durationMs !== undefined && durationMs >= 0 ? { durationMs } : {}),
+          ...(call.result.text != null ? { publicText: call.result.text } : {}) } })
     }
   }
+  // All timestamps above are canonical UTC. Keep insertion order for ties.
+  events.sort((a, b) => a.at < b.at ? -1 : a.at > b.at ? 1 : 0)
   const complete = gaps.length === 0 && sessions.every((session) => session.integrity.sourceFiles.length > 0)
   return parseRecord({
     schema: 'agent-record.v1', runId: options.recordId, title: options.title, idScheme: 'shared-session.v1', nodes, events, artifacts,
@@ -134,7 +155,8 @@ export function fromHarnessSessions(sessions: readonly HarnessSession[], options
     profileVersions: options.profileVersions ? [...options.profileVersions] : undefined,
     sources: [...sourceFiles.values()],
     terminal: null,
-    coverage: { completeOriginalCapture: complete, publicContent: 'Raw shared-session projection; review before publication', categoryMethod: 'unclassified native events', cost: 'Unknown', gaps },
+    coverage: { completeOriginalCapture: complete, publicContent: 'Raw shared-session projection; review before publication',
+      categoryMethod: 'Tool name and command keywords', cost: 'Unknown', gaps },
   })
 }
 
