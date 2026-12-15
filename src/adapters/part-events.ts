@@ -35,7 +35,7 @@ interface NativeFrame { event: Json; at?: string; row?: PartEventRow }
 interface PartFrame extends NativeFrame { where(): Json; full(path: (string | number)[], value: Json): Json }
 type Content = { path: (string | number)[]; value: Json; text?: string }
 type Draft = { firstSeq?: number; frame: NativeFrame; at?: string; kind: string; category: string; label: string; detail: Json; item?: number; body?: Content; input?: Content }
-type Seen = { part: Json; frame: NativeFrame; firstMs: number | null; firstSeq?: number }
+type Seen = { part: Json; frame: NativeFrame; firstMs: number | null; firstSeq?: number; boundary?: number }
 const content = (path: (string | number)[], value: Json, text?: string): Content => ({ path, value, text })
 
 // Runtime's sandbox-executor-output preserves the native status on a failed
@@ -81,19 +81,43 @@ function observeCodex(items: Map<string, CodexItem>, frame: NativeFrame, clock: 
     firstMs: previous?.firstMs ?? clock, firstSeq: previous?.firstSeq ?? frame.row?.seq })
 }
 
-/** Collapse updates by native identity, keeping the final frame and its first recorded clock. */
+// Some producers use the same part id for every assistant item in a turn.
+// A new tool followed by a non-extending snapshot starts another item. A
+// continuation can span tool activity. Within an item the final revision wins.
+function startsNewText(previous: Seen, part: Json, boundary: number) {
+  return part.type === 'text' && previous.boundary !== boundary &&
+    typeof previous.part.text === 'string' && previous.part.text.length > 0 &&
+    typeof part.text === 'string' && part.text.length > 0 && !part.text.startsWith(previous.part.text)
+}
+
+/** Preserve first observation order and the final source frame of each item. */
 function collect(node: Json, frames: Iterable<NativeFrame>) {
-  const roles = new Map<string, string>(), parts = new Map<string, Seen>(), codex = new Map<string, CodexItem>()
+  const roles = new Map<string, string>(), parts: Seen[] = [], codex = new Map<string, CodexItem>()
+  const current = new Map<string, Seen>(), tools = new Map<string, number>()
   const extras: { frame: NativeFrame; at: number | null; kind: string; data: Json }[] = []
   let clock: number | null = node.start ? Date.parse(node.start) : null, done: Json = null
   for (const frame of frames) {
-    const { event } = frame, data = event?.data ?? {}, recorded = isoAt(frame.at)
+    const { event } = frame, data = event?.data ?? {}, recorded = isoAt(frame.at ?? event?.at)
     if (recorded) clock = Date.parse(recorded)
     if (event?.type === 'message.updated' && data.info?.id && data.info?.role) roles.set(data.info.id, data.info.role)
     else if (event?.type === 'message.part.updated' && data.part?.id) {
       const part = data.part, time = num(part.state?.time?.start) ?? num(part.time?.start)
       if (time !== undefined) clock = Math.max(clock ?? 0, time)
-      parts.set(part.id, { part, frame, firstMs: parts.get(part.id)?.firstMs ?? clock, firstSeq: parts.get(part.id)?.firstSeq ?? frame.row?.seq })
+      const session = part.sessionID ?? '', key = JSON.stringify([session, part.type, part.id])
+      const previous = current.get(key)
+      const boundary = tools.get(session) ?? 0
+      if (previous && part.type === 'text' && previous.boundary !== boundary && !part.text) continue
+      if (!previous || startsNewText(previous, part, boundary)) {
+        const item = { part, frame, firstMs: clock, firstSeq: frame.row?.seq, boundary }
+        current.set(key, item)
+        parts.push(item)
+        if (part.type === 'tool') tools.set(session, boundary + 1)
+      } else {
+        previous.part = part
+        previous.frame = frame
+        previous.firstMs ??= clock
+        previous.boundary = boundary
+      }
       const end = num(part.state?.time?.end) ?? num(part.time?.end)
       if (end !== undefined) clock = Math.max(clock ?? 0, end)
     } else if (event?.type === 'raw' && data.event?.role === 'tool' && typeof data.event.tool_call_id === 'string') extras.push({ frame, at: clock, kind: 'tool-result', data: data.event })
@@ -124,7 +148,7 @@ function toolDrafts(frame: NativeFrame, at: string | undefined, name: string, id
 }
 
 function partDrafts(node: Json, seen: Seen, roles: Map<string, string>, categoryOf?: (name: string, input: unknown) => string): Draft[] {
-  const { part, frame, firstMs } = seen, id = part.id, role = roles.get(part.messageID) === 'user' ? 'user' : 'assistant'
+  const { part, frame, firstMs } = seen, id = part.id, role = part.role === 'user' || roles.get(part.messageID) === 'user' ? 'user' : 'assistant'
   const at = isoAt((part.type === 'tool' ? num(part.state?.time?.start) : num(part.time?.start)) ?? firstMs ?? undefined) ?? node.start
   if (part.type === 'text' || part.type === 'reasoning') {
     const text = str(part.text)
@@ -182,7 +206,7 @@ function project(node: Json, frames: Iterable<NativeFrame>, categoryOf?: (name: 
     for (const draft of part) draft.firstSeq = draft.kind === 'tool-result' ? draft.frame.row?.seq : seen.firstSeq
     drafts.push(...part); produced += countResults ? part.length : part.filter(draft => draft.at && draft.kind === 'message').length
   }
-  for (const seen of state.parts.values()) append(seen, partDrafts(node, seen, state.roles, categoryOf))
+  for (const seen of state.parts) append(seen, partDrafts(node, seen, state.roles, categoryOf))
   for (const seen of state.codex.values()) append(seen, codexDrafts(node, seen, categoryOf), true)
   for (const extra of state.extras) {
     const draft = extraDraft(node, extra)
@@ -258,12 +282,22 @@ export function projectPartEvents(first: Json, second: Json, rel?: string, entry
   }
   const result: RecordEvent[] = []
   for (const rows of groups.values()) {
+    // History and the resumed live window may overlap. The sequence belongs
+    // to this stream and attempt. Do not move a part back to an earlier frame.
+    if (rows.some((row, i) => i > 0 && row.seq < rows[i - 1].seq)) rows.sort((a, b) => a.seq - b.seq)
     const frames = rows.map(row => ({ event: row, at: row.at, row }))
     const { drafts, done } = project(node, frames)
+    const identities = new Set<string>()
     const projected = drafts.filter(draft => draft.at).map(draft => {
       const row = draft.frame.row!, native = draft.detail.nativeRecordId ?? row.seq
       const detail = { ...draft.detail, streamSeq: draft.firstSeq ?? row.seq, ...(row.stream !== undefined ? { stream: row.stream } : {}), ...(row.attempt !== undefined ? { attempt: row.attempt } : {}) }
-      return { id: JSON.stringify([node.id, row.stream ?? null, row.attempt ?? null, native, draft.kind, draft.item ?? (draft.kind === 'tool-result' ? 1 : 0)]), node: node.id, at: draft.at, kind: draft.kind, category: draft.category, label: draft.label, ...(row.source ? { source: row.source } : {}), detail } as RecordEvent
+      const identity = [node.id, row.stream ?? null, row.attempt ?? null, native, draft.kind, draft.item ?? (draft.kind === 'tool-result' ? 1 : 0)]
+      const base = JSON.stringify(identity)
+      // Keep the original live key for the first item. Its successors must
+      // keep their keys as more snapshots arrive or the final source moves.
+      const id = identities.has(base) ? JSON.stringify([...identity, detail.streamSeq]) : base
+      identities.add(base)
+      return { id, node: node.id, at: draft.at, kind: draft.kind, category: draft.category, label: draft.label, ...(row.source ? { source: row.source } : {}), detail } as RecordEvent
     })
     applyUsage([...projected].reverse().find(event => event.kind === 'message' && event.detail.role === 'assistant' && (event.detail.publicText || event.detail.reasoning)) ?? projected.at(-1), done)
     result.push(...projected)

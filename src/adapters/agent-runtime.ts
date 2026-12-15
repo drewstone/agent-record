@@ -47,7 +47,7 @@ import { projectPartEvents, projectPartFrames } from './part-events.js'
 import { assembleRecord, type AssemblyOptions } from './harness-sessions.js'
 import { piSessions, readPi, type PiSession } from './pi.js'
 
-export const ADAPTER_VERSION = '2.8.5'
+export const ADAPTER_VERSION = '2.8.6'
 export { readOpenCodeUsage } from './opencode.js'
 export { ID_SCHEME }
 export { categoryOf, type Category } from './harness-reader.js'
@@ -561,7 +561,7 @@ export class Ingest {
   }
 
   // ----- channels 0 and 6: the live Sandbox event stream of a node -----
-  /** A node's Sandbox session event stream as recorded (the final state of each part id): its live view while it runs, and
+  /** A node's Sandbox session event stream as recorded (the final state of each item): its live view while it runs, and
    *  after it settles only when no other channel holds its conversation, so one turn is never shown from two. */
   readLiveStream(node: NodeDraft, reason = 'live-stream-until-settled') {
     const dir = `${LIVE_STREAM}/${encodeURIComponent(node.id)}`
