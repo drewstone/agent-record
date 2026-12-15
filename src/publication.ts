@@ -6,6 +6,7 @@
  * The publication's own files (manifest, review overlay, lock, id map ledger) belong to the site that publishes them.
  */
 import { createHash } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import { anchorId, parseAnchor, ID_SCHEME, type AnchorSource } from './anchor.js'
 import type { RunRecord } from './record.js'
@@ -103,22 +104,39 @@ export function checkAnchors(record: Pick<RunRecord, 'events'>, readObject?: (pa
   return problems
 }
 
-type EventLike = { id: string; source?: { path?: string; sha256?: string; line?: number; pointer?: string; item?: number } | null; detail?: Record<string, unknown> }
+type EventLike = { id: string; node?: unknown; kind?: unknown; source?: { path?: string; sha256?: string; line?: number; pointer?: string; item?: number } | null; detail?: Record<string, unknown> }
+
+/** A retained tool part can gain a reply on re-ingest. Only follow its old
+ * citation if item zero is the entire original call, with the same actor
+ * and native identity, and item one is that call's result. */
+function recoveredCall(event: EventLike, candidates: EventLike[]) {
+  if (candidates.length !== 2 || !event.source || event.source.item !== undefined || event.kind !== 'message') return
+  const call = candidates.find(e => e.source?.item === 0)
+  const reply = candidates.find(e => e.source?.item === 1)
+  if (!call || !reply || reply.kind !== 'tool-result' || !event.node || reply.node !== event.node) return
+  const calls = event.detail?.publicToolCalls
+  const native = event.detail?.nativeRecordId
+  if (!Array.isArray(calls) || calls.length !== 1 || typeof native !== 'string' || !native) return
+  const id = calls[0]?.id
+  if (typeof id !== 'string' || !id || reply.detail?.toolCallId !== id || reply.detail.nativeRecordId !== native) return
+  if (!isDeepStrictEqual(reply.source, { ...event.source, item: 1 })) return
+  if (isDeepStrictEqual(call, { ...event, id: call.id, source: { ...event.source, item: 0 } })) return call
+}
 
 /**
  * Map every event id of an earlier record to the event of a new record that holds the same bytes: the same object
  * (sha256) and the same line or pointer, and the same item when one line holds several; a whole-object event maps by
- * object. A candidate that matches more than one new event, or none, is reported instead of guessed.
+ * object. If the original call has acquired its reply, bind the unchanged call only. Report all other ambiguities.
  */
 export function buildIdMap(previous: { events: EventLike[] }, next: { events: EventLike[] }) {
   const key = (source: EventLike['source'], withItem: boolean) =>
     source?.sha256 ? `${source.sha256}\0${source.line ?? ''}\0${source.pointer ?? ''}${withItem ? `\0${source.item ?? ''}` : ''}` : null
-  const exact = new Map<string, string[]>()
-  const loose = new Map<string, string[]>()
+  const exact = new Map<string, EventLike[]>()
+  const loose = new Map<string, EventLike[]>()
   for (const event of next.events) {
     for (const [map, withItem] of [[exact, true], [loose, false]] as const) {
       const k = key(event.source, withItem)
-      if (k) map.set(k, [...(map.get(k) ?? []), event.id])
+      if (k) map.set(k, [...(map.get(k) ?? []), event])
     }
   }
   const nextIds = new Set(next.events.map((event) => event.id))
@@ -127,7 +145,8 @@ export function buildIdMap(previous: { events: EventLike[] }, next: { events: Ev
   for (const event of previous.events) {
     if (nextIds.has(event.id)) continue
     const candidates = exact.get(key(event.source, true) ?? '') ?? loose.get(key(event.source, false) ?? '') ?? []
-    if (candidates.length === 1) map[event.id] = candidates[0]!
+    const match = candidates.length === 1 ? candidates[0] : recoveredCall(event, candidates)
+    if (match) map[event.id] = match.id
     else unmapped.push({ id: event.id, reason: candidates.length ? `${candidates.length} events hold these bytes` : 'no event holds these bytes' })
   }
   return { map, unmapped }

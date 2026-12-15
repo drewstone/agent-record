@@ -229,6 +229,8 @@ A whole-page event is `<o>` alone, and a collapsed run of stream deltas takes it
 Each event's `source` carries the same `sha256`, `line` or `pointer`, and `item`, so anyone can recompute the ID from the object alone.
 The ID holds no node ID, channel, position or suffix: a new join, a channel choice or a converter release moves events between nodes without changing an ID.
 A repeated anchor is an error, and a 12-digit prefix names exactly one object among the record's sources.
+A tool call that was the only event at its source can gain a recorded reply in a later conversion. The call then has item 0 and the reply has item 1. When building a publication’s ID map, `buildIdMap` redirects the old citation to the unchanged call only if those two events have the same source, actor, native record ID and tool call ID. Other ambiguous matches remain unresolved. The earlier publication stays intact.
+
 Native record IDs (Claude Code `uuid`, Pi `id`, part IDs, stream `seq`) stay in `detail.nativeRecordId`.
 
 `@drewstone/agent-record/publication` exports `anchorId`, `parseAnchor`, `checkAnchors` (every ID recomputed from its object, which the caller supplies as bytes), `buildIdMap` (earlier IDs to the event holding the same bytes, ambiguous ones reported), `sourceBytes`, and the `evidence.snapshot.v1` and `agent-record.bundle.v1` schemas.
