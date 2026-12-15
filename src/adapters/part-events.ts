@@ -57,9 +57,27 @@ export function toolReply(tool: unknown, state: Json): { failed: boolean; field:
   }
 }
 
+const codexTools = new Set(['command_execution', 'web_search', 'file_change', 'mcp_tool_call', 'collab_tool_call'])
+type CodexItem = Seen & { phase: string; endMs: number | null; path: string[] }
+
+// Codex exec wrote raw items directly in data before the SDK wrapped them
+// in data.event. A later start from an overlapping window cannot reopen a result.
+function observeCodex(items: Map<string, CodexItem>, frame: NativeFrame, clock: number | null) {
+  const data = frame.event.data
+  if (!data || (data.backend != null && data.backend !== 'codex')) return
+  const inner = data.event ?? data, part = inner.item, phase = inner.type
+  if (!part || !codexTools.has(part.type) || typeof part.id !== 'string' || !part.id) return
+  if (phase !== 'item.started' && phase !== 'item.updated' && phase !== 'item.completed') return
+  const previous = items.get(part.id)
+  if (previous?.phase === 'item.completed' && phase !== 'item.completed') return
+  const path = data.event ? ['data', 'event', 'item'] : ['data', 'item']
+  items.set(part.id, { part, frame, path, phase, endMs: clock,
+    firstMs: previous?.firstMs ?? clock, firstSeq: previous?.firstSeq ?? frame.row?.seq })
+}
+
 /** Collapse updates by native identity, keeping the final frame and its first recorded clock. */
 function collect(node: Json, frames: Iterable<NativeFrame>) {
-  const roles = new Map<string, string>(), parts = new Map<string, Seen>(), codex = new Map<string, Seen>()
+  const roles = new Map<string, string>(), parts = new Map<string, Seen>(), codex = new Map<string, CodexItem>()
   const extras: { frame: NativeFrame; at: number | null; kind: string; data: Json }[] = []
   let clock: number | null = node.start ? Date.parse(node.start) : null, done: Json = null
   for (const frame of frames) {
@@ -72,11 +90,9 @@ function collect(node: Json, frames: Iterable<NativeFrame>) {
       parts.set(part.id, { part, frame, firstMs: parts.get(part.id)?.firstMs ?? clock, firstSeq: parts.get(part.id)?.firstSeq ?? frame.row?.seq })
       const end = num(part.state?.time?.end) ?? num(part.time?.end)
       if (end !== undefined) clock = Math.max(clock ?? 0, end)
-    } else if (event?.type === 'raw' && data.event?.type === 'item.completed' && data.event.item?.id) {
-      const part = data.event.item
-      codex.set(part.id, { part, frame, firstMs: clock, firstSeq: codex.get(part.id)?.firstSeq ?? frame.row?.seq })
     } else if (event?.type === 'raw' && data.event?.role === 'tool' && typeof data.event.tool_call_id === 'string') extras.push({ frame, at: clock, kind: 'tool-result', data: data.event })
     else if (event?.type === 'raw' && data.event?.type === 'rate_limit_event') extras.push({ frame, at: clock, kind: 'rate-limit', data: data.event.rate_limit_info ?? {} })
+    else if (event?.type === 'raw') observeCodex(codex, frame, clock)
     else if (event?.type === 'done') done = { data, usage: event.usage }
     else if (event?.type === 'result' && data.outcome && data.outcome.type !== 'completed') extras.push({ frame, at: clock, kind: 'execution-error', data: data.outcome })
   }
@@ -118,15 +134,23 @@ function partDrafts(node: Json, seen: Seen, roles: Map<string, string>, category
       ...(end !== undefined && started !== undefined ? { duration: Math.max(0, end - started) } : {}) })
 }
 
-function codexDrafts(node: Json, seen: Seen, categoryOf?: (name: string, input: unknown) => string): Draft[] {
-  const { part: item, frame, firstMs } = seen, at = isoAt(firstMs ?? undefined) ?? node.start
-  if (!at || !['command_execution', 'mcp_tool_call', 'web_search', 'file_change'].includes(item.type)) return []
-  const name = item.type === 'mcp_tool_call' ? str(item.tool ?? item.name) : item.type
-  const input = item.type === 'command_execution' ? { command: item.command } : item.type === 'web_search' ? { query: item.query } : item.type === 'file_change' ? { changes: item.changes } : item.arguments ?? {}
-  const path = ['data', 'event', 'item']
-  return toolDrafts(frame, at, name, str(item.id), str(item.id), content(path, item, JSON.stringify(input)), content(path, item, str(item.aggregated_output ?? item.result ?? item.output ?? item.status)),
-    { category: categoryOf?.(name, input) ?? 'other', error: typeof item.exit_code === 'number' && item.exit_code !== 0 || item.status === 'failed',
-      exitCode: Number.isSafeInteger(item.exit_code) ? item.exit_code : undefined, marked: true, carried: true })
+function codexDrafts(node: Json, seen: CodexItem, categoryOf?: (name: string, input: unknown) => string): Draft[] {
+  const { part: item, frame, path, phase, firstMs, endMs } = seen
+  const at = isoAt(firstMs ?? undefined) ?? node.start
+  if (!at) return []
+  const name = item.type === 'mcp_tool_call' || item.type === 'collab_tool_call'
+    ? [item.server, item.tool ?? item.name].filter(Boolean).join('/') || item.type : item.type
+  const input = item.type === 'command_execution' ? { command: item.command }
+    : item.type === 'web_search' ? { query: item.query, action: item.action }
+    : item.type === 'file_change' ? { changes: item.changes } : item.arguments ?? {}
+  const exitCode = item.type === 'command_execution' && Number.isSafeInteger(item.exit_code) ? item.exit_code : undefined
+  const error = (exitCode !== undefined && exitCode !== 0) || item.status === 'failed' || item.status === 'declined' ||
+    item.error != null || (item.type === 'mcp_tool_call' && item.result?.isError === true)
+  const output = item.aggregated_output ?? item.result ?? item.output ?? item.error?.message ?? item.error ?? item.status
+  const reply = phase === 'item.completed' ? content(path, item, str(output)) : undefined
+  return toolDrafts(frame, at, name, item.id, item.id, content(path, item, JSON.stringify(input)), reply,
+    { category: categoryOf?.(name, input) ?? 'other', error, exitCode, marked: true,
+      carried: true, end: isoAt(endMs ?? undefined) ?? at })
 }
 
 function extraDraft(node: Json, extra: ReturnType<typeof collect>['extras'][number]): Draft | undefined {
