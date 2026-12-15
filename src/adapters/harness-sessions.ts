@@ -140,9 +140,14 @@ export function fromHarnessSessions(sessions: readonly HarnessSession[], options
           ...(copied ? { inherited: true } : {}), ...(start ? {} : { atBasis: 'carried' }),
           publicToolCalls: [{ id: call.id, name: call.name, ...(input !== undefined ? { input } : {}) }] } })
       if (!call.result) continue
+      // Older versions of the optional session reader have no exit field.
+      const exit = 'exitCode' in call.result ? call.result.exitCode : undefined
+      const measured = typeof exit === 'number' && Number.isSafeInteger(exit)
       const durationMs = start && end ? Date.parse(end) - Date.parse(start) : undefined
       events.push({ ...base, id: eventKey(id, 'result', call.id), at: end ?? at, kind: copied ? 'context' : 'tool-result', label: `tool result · ${call.name}`,
-        detail: { role: 'toolResult', toolCallId: call.id, ...(outcome ?? { isError: call.result.isError }),
+        detail: { role: 'toolResult', toolCallId: call.id, ...(outcome ?? {
+          isError: call.result.isError || (measured && exit !== 0), ...(measured ? { exitCode: exit } : {}),
+        }),
           ...(copied ? { inherited: true } : {}), ...(end ? {} : { atBasis: 'carried' }),
           ...(durationMs !== undefined && durationMs >= 0 ? { durationMs } : {}),
           ...(call.result.text != null ? { publicText: call.result.text } : {}) } })

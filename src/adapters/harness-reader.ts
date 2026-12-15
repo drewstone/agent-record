@@ -296,6 +296,6 @@ function canonicalInput(value: Json): string {
 /** Safe activity metadata: command arguments and URL credentials never become a display name. */
 export function toolObservation(tool: unknown, state: Json) {
   const name = typeof tool === 'string' ? tool : null, args = state?.input ?? null
-  return { tool: name, start: num(state?.time?.start) ?? null, end: num(state?.time?.end) ?? null, failed: toolReply(state)?.failed ?? false,
+  return { tool: name, start: num(state?.time?.start) ?? null, end: num(state?.time?.end) ?? null, failed: toolReply(name, state)?.failed ?? false,
     inputDigest: sha(canonicalInput([tool ?? null, args])).slice(0, 16), name: stepName(name, args) }
 }

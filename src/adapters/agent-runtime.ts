@@ -47,7 +47,7 @@ import { projectPartEvents, projectPartFrames } from './part-events.js'
 import { assembleRecord, type AssemblyOptions } from './harness-sessions.js'
 import { piSessions, readPi, type PiSession } from './pi.js'
 
-export const ADAPTER_VERSION = '2.8.2'
+export const ADAPTER_VERSION = '2.8.3'
 export { readOpenCodeUsage } from './opencode.js'
 export { ID_SCHEME }
 export { categoryOf, type Category } from './harness-reader.js'
