@@ -57,6 +57,12 @@ export function toolReply(tool: unknown, state: Json): { failed: boolean; field:
   }
 }
 
+// Runtime may store a placeholder input or output to satisfy a transport
+// schema. A completed call can still have no recorded payload.
+export function toolOutput(state: Json, field: string) {
+  return field === 'output' && state.metadata?.outputCaptured === false ? undefined : state[field]
+}
+
 const codexTools = new Set(['command_execution', 'web_search', 'file_change', 'mcp_tool_call', 'collab_tool_call'])
 type CodexItem = Seen & { phase: string; endMs: number | null; path: string[] }
 
@@ -105,13 +111,14 @@ type ToolOptions = {
   end?: string; duration?: number; carried?: boolean; marked?: boolean
 }
 function toolDrafts(frame: NativeFrame, at: string | undefined, name: string, id: string, native: string,
-  input: Content, result: Content | undefined, options: ToolOptions): Draft[] {
+  input: Content | undefined, result: Content | undefined, options: ToolOptions): Draft[] {
   const base = { frame, at, category: options.category }, nativeRecordId = native
   const call: Draft = { ...base, kind: 'message', label: `assistant · ${name}`, ...(options.marked ? { item: 0 } : {}), input,
-    detail: { role: 'assistant', nativeRecordId, publicToolCalls: [{ id, name, input: input.text ?? JSON.stringify(input.value) }] } }
+    detail: { role: 'assistant', nativeRecordId, publicToolCalls: [{ id, name, ...(input ? { input: input.text ?? JSON.stringify(input.value) } : {}) }] } }
   if (!result) return [call]
-  return [call, { ...base, at: options.end ?? at, kind: 'tool-result', item: 1, label: `tool result · ${name}`, body: result,
-    detail: { role: 'toolResult', nativeRecordId, toolCallId: id, isError: options.error, publicText: result.text ?? str(result.value),
+  const body = result.value === undefined ? undefined : result
+  return [call, { ...base, at: options.end ?? at, kind: 'tool-result', item: 1, label: `tool result · ${name}`, body,
+    detail: { role: 'toolResult', nativeRecordId, toolCallId: id, isError: options.error, ...(body ? { publicText: body.text ?? str(body.value) } : {}),
       ...(options.exitCode !== undefined ? { exitCode: options.exitCode } : {}),
       ...(options.duration !== undefined ? { durationMs: options.duration } : {}), ...(options.carried ? { atBasis: 'carried' } : {}) } }]
 }
@@ -128,7 +135,9 @@ function partDrafts(node: Json, seen: Seen, roles: Map<string, string>, category
   const state = part.state ?? {}, name = str(part.tool), reply = toolReply(name, state)
   const started = num(state.time?.start), start = started ?? firstMs, end = num(state.time?.end)
   // A duration is the part's own start and end; the clock of the frame that first showed the part measures nothing.
-  return toolDrafts(frame, at, name, str(part.callID || id), id, content(['data', 'part', 'state', 'input'], state.input ?? {}), reply && at ? content(['data', 'part', 'state', reply.field], state[reply.field]) : undefined,
+  const input = state.metadata?.argsCaptured === false ? undefined : content(['data', 'part', 'state', 'input'], state.input ?? {})
+  const result = reply && at ? content(['data', 'part', 'state', reply.field], toolOutput(state, reply.field)) : undefined
+  return toolDrafts(frame, at, name, str(part.callID || id), id, input, result,
     { category: categoryOf?.(name, state.input) ?? 'other', error: reply?.failed ?? false, exitCode: reply?.exitCode,
       marked: !!reply, end: isoAt(end ?? start ?? undefined) ?? node.start,
       ...(end !== undefined && started !== undefined ? { duration: Math.max(0, end - started) } : {}) })
@@ -145,7 +154,7 @@ function codexDrafts(node: Json, seen: CodexItem, categoryOf?: (name: string, in
     : item.type === 'file_change' ? { changes: item.changes } : item.arguments ?? {}
   const exitCode = item.type === 'command_execution' && Number.isSafeInteger(item.exit_code) ? item.exit_code : undefined
   const error = (exitCode !== undefined && exitCode !== 0) || item.status === 'failed' || item.status === 'declined' ||
-    item.error != null || (item.type === 'mcp_tool_call' && item.result?.isError === true)
+    item.error != null || (item.type === 'mcp_tool_call' && (item.result?.isError === true || item.result?.is_error === true))
   const output = item.aggregated_output ?? item.result ?? item.output ?? item.error?.message ?? item.error ?? item.status
   const reply = phase === 'item.completed' ? content(path, item, str(output)) : undefined
   return toolDrafts(frame, at, name, item.id, item.id, content(path, item, JSON.stringify(input)), reply,

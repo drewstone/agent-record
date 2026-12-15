@@ -2,7 +2,7 @@
 import { existsSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import type { Ingest, NodeDraft } from './agent-runtime.js'
-import { categoryOf, filesUnder, isoAt, readLines, sha, splitLines, str, type Json, type Line, type SessionFile, type SessionReader } from './harness-reader.js'
+import { categoryOf, filesUnder, isoAt, readLines, splitLines, str, type Json, type Line, type SessionFile, type SessionReader } from './harness-reader.js'
 
 /** A bridge export: its rows, and the bridge session id its `sessions` row names. */
 export interface BridgeStream extends SessionFile {
@@ -74,6 +74,23 @@ export function readBridgeStream(ingest: Ingest, node: NodeDraft, stream: Bridge
   return true
 }
 
+// A retry may repeat an entire prefix, or reissue the same call and get a
+// different answer. Only trim through a boundary with no outstanding calls.
+function replayPrefix(previous: Line[], next: Line[]): number {
+  const pending = new Set<string>()
+  let end = 0
+  for (let i = 0; i < Math.min(previous.length, next.length); i++) {
+    const event = next[i]!.value.event
+    if (JSON.stringify(event) !== JSON.stringify(previous[i]!.value.event)) break
+    if (event.kind === 'tool_call') {
+      if (!event.toolCallId || pending.has(event.toolCallId)) break
+      pending.add(event.toolCallId)
+    } else if (event.kind === 'tool_result' && !pending.delete(event.toolCallId)) break
+    if (!pending.size) end = i + 1
+  }
+  return end
+}
+
 export function readRootStream(ingest: Ingest, node: NodeDraft) {
   const rel = 'root-stream.jsonl'
   const abs = join(ingest.runDir, rel)
@@ -83,38 +100,25 @@ export function readRootStream(ingest: Ingest, node: NodeDraft) {
   if (!rows.length) return false
   if (!ingest.claim(entry.sha256, node.id, rel)) return false
   ingest.fileSource(rel)
-  // A resumed attempt can replay its predecessor from the start; drop the replayed prefix.
-  const fingerprint = (row: Line) => {
-    const event = row.value.event
-    return `${event.kind}\0${event.toolCallId ?? ''}\0${sha(JSON.stringify(event.text ?? event.args ?? event.result ?? ''))}`
-  }
-  const byAttempt = new Map<number, Line[]>()
+  // File order survives a supervisor restart, while attempt numbers can reset.
+  const attempts: Line[][] = []
   for (const row of rows) {
-    const attempt = Number(row.value.attempt ?? 1)
-    const list = byAttempt.get(attempt) ?? []
-    list.push(row)
-    byAttempt.set(attempt, list)
+    const last = attempts.at(-1)
+    if (last && last[0]!.value.attempt === row.value.attempt) last.push(row)
+    else attempts.push([row])
   }
-  const kept: Line[] = []
-  let previous: Line[] = []
   let replayed = 0
-  for (const attempt of [...byAttempt.keys()].sort((a, b) => a - b)) {
-    const list = byAttempt.get(attempt)!
-    let skip = 0
-    while (skip < list.length && skip < previous.length && fingerprint(list[skip]!) === fingerprint(previous[skip]!)) skip++
-    replayed += skip
-    kept.push(...list.slice(skip))
-    previous = list
-  }
   let block: { kind: string; rows: Line[] } | null = null
   let untimed = 0
-  const callIds = new Map<string, number>()
-  const resultIds = new Set<string>()
+  let unanswered = 0
+  const callIds = new Map<string, number[]>()
+  let scope: { attempt?: number; stream?: string } = {}
   const flush = () => {
     if (!block) return
     const first = block.rows[0]!
     const text = block.rows.map((row) => str(row.value.event.text)).join('')
     const at = isoAt(first.value.at)
+    if (!at) untimed += block.rows.length
     const lastRow = block.rows.at(-1)!
     if (at && text.trim()) {
       ingest.emit({
@@ -126,6 +130,7 @@ export function readRootStream(ingest: Ingest, node: NodeDraft) {
         source: { path: rel, sha256: entry.sha256, line: first.line },
         detail: {
           role: 'assistant',
+          ...scope,
           ...(first.value.seq !== undefined ? { nativeRecordId: String(first.value.seq) } : {}),
           ...ingest.shown(block.kind === 'text_delta' ? 'publicText' : 'reasoning', text, block.rows.length === 1 ? () => ingest.lineSource(rel, first.line, first.raw) : null),
           ...(block.rows.length > 1 ? { anchorRange: [first.line, lastRow.line] } : {}),
@@ -134,27 +139,33 @@ export function readRootStream(ingest: Ingest, node: NodeDraft) {
     }
     block = null
   }
-  for (const row of kept) {
+  const consume = (row: Line) => {
     const event = row.value.event
     const kind = str(event.kind)
     if (kind === 'text_delta' || kind === 'reasoning_delta') {
       if (block && block.kind !== kind) flush()
       block ??= { kind, rows: [] }
       block.rows.push(row)
-      continue
+      return
     }
     flush()
     const at = isoAt(row.value.at)
     if (!at) {
       untimed++
-      continue
+      return
     }
     const source = { path: rel, sha256: entry.sha256, line: row.line }
-    const native = row.value.seq !== undefined ? { nativeRecordId: String(row.value.seq) } : {}
+    const native = { ...scope, ...(row.value.seq !== undefined ? { nativeRecordId: String(row.value.seq) } : {}) }
     const full = () => ingest.lineSource(rel, row.line, row.raw)
+    const id = str(event.toolCallId)
     if (kind === 'tool_call') {
       // A stream row without args says nothing about them: the call omits `input` rather than claiming `{}`.
-      callIds.set(str(event.toolCallId), Date.parse(at))
+      unanswered++
+      if (id) {
+        const queue = callIds.get(id) ?? []
+        queue.push(Date.parse(at))
+        callIds.set(id, queue)
+      }
       ingest.emit({
         node: node.id,
         at,
@@ -162,12 +173,14 @@ export function readRootStream(ingest: Ingest, node: NodeDraft) {
         category: categoryOf(str(event.toolName), event.args),
         label: `assistant · ${str(event.toolName)}`,
         source,
-        detail: { role: 'assistant', ...native, publicToolCalls: [{ id: str(event.toolCallId), name: str(event.toolName), ...(event.args === undefined || event.args === null ? {} : ingest.shown('input', JSON.stringify(event.args), full)) }] },
+        detail: { role: 'assistant', ...native, publicToolCalls: [{ id, name: str(event.toolName), ...(event.argsCaptured === false || event.args == null ? {} : ingest.shown('input', JSON.stringify(event.args), full)) }] },
       })
     } else if (kind === 'tool_result') {
-      const result = event.result
+      const start = callIds.get(id)?.shift()
+      if (start !== undefined) unanswered--
+      const result = event.outputCaptured === false ? undefined : event.result === undefined ? event.error?.message : event.result
+      const exitCode = Number.isSafeInteger(event.exitCode) ? event.exitCode : undefined
       const body = typeof result === 'string' ? result : result && typeof result === 'object' && typeof result.error === 'string' && Object.keys(result).length === 1 ? result.error : JSON.stringify(result ?? null)
-      resultIds.add(str(event.toolCallId))
       ingest.emit({
         node: node.id,
         at,
@@ -178,10 +191,14 @@ export function readRootStream(ingest: Ingest, node: NodeDraft) {
         detail: {
           role: 'toolResult',
           ...native,
-          toolCallId: str(event.toolCallId),
-          ...(callIds.has(str(event.toolCallId)) ? { durationMs: Math.max(0, Date.parse(at) - callIds.get(str(event.toolCallId))!) } : {}),
-          isError: Boolean(result && typeof result === 'object' && ('error' in result || result.isError === true)),
-          ...ingest.shown('publicText', body, full),
+          ...(id ? { toolCallId: id } : {}),
+          ...(start !== undefined && Date.parse(at) > start ? { durationMs: Date.parse(at) - start } : {}),
+          ...(exitCode !== undefined ? { exitCode } : {}),
+          isError: event.status === 'error' || event.isError === true || (exitCode !== undefined && exitCode !== 0) ||
+            (event.status == null && event.isError == null && exitCode === undefined &&
+              Boolean(event.error != null || (result && typeof result === 'object' &&
+                (result.error != null || result.isError === true || result.is_error === true)))),
+          ...(result === undefined ? {} : ingest.shown('publicText', body, full)),
         },
       })
     } else {
@@ -189,14 +206,24 @@ export function readRootStream(ingest: Ingest, node: NodeDraft) {
       ingest.emitRecord(node, at, source, { ...event, type: kind || 'event' }, native)
     }
   }
-  flush()
+  const seen = new Set<number>()
+  for (const [index, list] of attempts.entries()) {
+    const attempt = list[0]!.value.attempt
+    scope = Number.isSafeInteger(attempt) ? { attempt } : {}
+    if (seen.has(attempt)) scope.stream = `${rel}#L${list[0]!.line}`
+    seen.add(attempt)
+    callIds.clear()
+    const skip = index ? replayPrefix(attempts[index - 1]!, list) : 0
+    replayed += skip
+    for (let i = skip; i < list.length; i++) consume(list[i]!)
+    flush()
+  }
   if (untimed) ingest.gaps.push({ nodeId: node.id, code: 'untimed-lines', detail: `${untimed} rows of ${ingest.sourcePath(rel)} carry no time` })
   if (replayed) ingest.gaps.push({ nodeId: node.id, code: 'root-replay-dropped', detail: `${replayed} rows of a resumed attempt repeat its predecessor and are not events` })
-  const unanswered = [...callIds.keys()].filter((id) => !resultIds.has(id)).length
   node.capture = {
     channel: 'root',
-    status: unanswered || replayed ? 'lossy' : 'complete',
-    reason: unanswered ? 'tool-results-not-streamed' : replayed ? 'resumed-attempt-replay-dropped' : null,
+    status: unanswered || replayed || untimed ? 'lossy' : 'complete',
+    reason: unanswered ? 'tool-results-not-streamed' : replayed ? 'resumed-attempt-replay-dropped' : untimed ? 'untimed-lines' : null,
   }
   return true
 }
