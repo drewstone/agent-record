@@ -241,6 +241,29 @@ test('a running node shows its live event stream, one row per part in its final 
   assert.equal(events[2].detail.durationMs, 1000)
 })
 
+test('a failed live tool retains its error, exact final line and duration', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'converter-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const { run, native } = writeNativeRun(root, { live: true })
+  const live = join(run, `evidence/live-stream/${encodeURIComponent('run-n:s0')}/exec.jsonl`)
+  const rows = structuredClone(LIVE_EVENTS)
+  const tool = rows.find(row => row.data.part?.state?.status === 'completed')
+  const error = 'Step failed. ' + 'Missing input. '.repeat(100)
+  Object.assign(tool.data.part.state, { status: 'failed', error })
+  writeFileSync(live, jsonl(rows))
+  const { record } = ingestRun(run, { runId: 'run-n', native, maxText: 1024 })
+  const [, call, reply] = childEvents(record)
+  assert.equal(reply.detail.isError, true)
+  assert.equal(reply.detail.toolCallId, call.detail.publicToolCalls[0].id)
+  assert.equal(reply.detail.durationMs, 1000)
+  assert.match(reply.detail.publicText, /^Step failed/)
+  assert.equal(reply.detail.clip.bytes, Buffer.byteLength(error))
+  const source = record.sources.find(row => row.sha256 === reply.detail.clip.sha256)
+  assert.equal(source.path, call.source.path)
+  assert.equal(source.line, rows.indexOf(tool) + 1)
+  assert.deepEqual(reply.source, { ...call.source, item: 1 })
+})
+
 test('a file cache shared across conversions never changes the record, and a changed file is read again', (t) => {
   const root = mkdtempSync(join(tmpdir(), 'converter-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
@@ -473,9 +496,16 @@ test('every harness file in a bundle is framed alike: one owner, its line window
   assert.equal(spawnSync(process.execPath, [INGEST, bundle, '--run-id', 'harnesses', '--out', join(root, 'b.json')]).status, 0)
   assert.equal(spawnSync(process.execPath, [INGEST, bundle, '--run-id', 'other', '--out', join(root, 'c.json')]).status, 64)
   const trajectory = { session: { id: 'owned' }, messages: [{ id: 'same-response', session_id: 'owned', data: { role: 'assistant', tokens: { input: 0 } } }], parts: [] }
+  trajectory.parts.push({ id: 'read-notes', session_id: 'owned', message_id: 'same-response', time_created: ms(3),
+    data: { type: 'tool', tool: 'read', state: { status: 'failed', error: 'Missing notes', time: { start: ms(3), end: ms(4) } } } })
   for (const [path, suffix] of [['oc/first.json', ''], ['oc/second.json', '\n']]) writeFileSync(join(bundle, path), JSON.stringify(trajectory) + suffix)
   writeBundle(['oc/first.json', 'oc/second.json'].map(path => ({ path, harness: 'opencode', sessionId: 'overlap' })))
-  const overlap = ingestBundle(bundle).record.nodes.find(node => node.id === 'opencode:overlap').nativeUsage
+  const joined = ingestBundle(bundle).record
+  const overlap = joined.nodes.find(node => node.id === 'opencode:overlap').nativeUsage
+  assert.deepEqual(overlap.tools.map(tool => [tool.id, tool.failed]), [['read-notes', true]])
+  const failed = joined.events.find(event => event.detail.toolCallId === 'read-notes')
+  assert.equal(failed.detail.isError, true)
+  assert.equal(failed.detail.publicText, 'Missing notes')
   assert.equal(overlap.calls, 1)
   assert.equal(overlap.sources.length, 2)
   assert.equal(overlap.responses.length, 1)

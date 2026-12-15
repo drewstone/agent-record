@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto'
 import { closeSync, openSync, readFileSync, readSync, readdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import type { BundleSession, Ingest, NodeDraft } from './agent-runtime.js'
-import { callSubject, num, type Json } from './part-events.js'
+import { callSubject, num, toolReply, type Json } from './part-events.js'
 
 export { isoAt, num, str, type Json } from './part-events.js'
 export type Source = { path: string; sha256: string; bytes: number; line?: number; pointer?: string; label?: string }
@@ -296,6 +296,6 @@ function canonicalInput(value: Json): string {
 /** Safe activity metadata: command arguments and URL credentials never become a display name. */
 export function toolObservation(tool: unknown, state: Json) {
   const name = typeof tool === 'string' ? tool : null, args = state?.input ?? null
-  return { tool: name, start: num(state?.time?.start) ?? null, end: num(state?.time?.end) ?? null, failed: state?.status === 'error',
+  return { tool: name, start: num(state?.time?.start) ?? null, end: num(state?.time?.end) ?? null, failed: toolReply(state)?.failed ?? false,
     inputDigest: sha(canonicalInput([tool ?? null, args])).slice(0, 16), name: stepName(name, args) }
 }
