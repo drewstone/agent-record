@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import type { Ingest, NodeDraft } from './agent-runtime.js'
-import { toolReply } from './part-events.js'
+import { toolOutput, toolReply } from './part-events.js'
 import { categoryOf, hexOf, isoAt, num, pointerOf, sha, toolObservation, str, type Json, type SessionReader } from './harness-reader.js'
 
 interface NativeStore { rel: string; abs: string; sessionIds: string[]; usageSessionIds: string[] }
@@ -234,6 +234,8 @@ function projectOpenCode(ingest: Ingest, node: NodeDraft, doc: Json, rel: string
       const end = isoAt(state.time?.end)
       const category = categoryOf(str(data.tool), state.input)
       const reply = toolReply(data.tool, state)
+      const output = reply && toolOutput(state, reply.field)
+      const input = state.metadata?.argsCaptured === false ? {} : ingest.shown('input', JSON.stringify(state.input ?? {}), full)
       ingest.emit({
         node: node.id,
         at: start,
@@ -241,7 +243,7 @@ function projectOpenCode(ingest: Ingest, node: NodeDraft, doc: Json, rel: string
         category,
         label: `assistant · ${str(data.tool)}`,
         source: reply ? { ...source, item: 0 } : source,
-        detail: { role: 'assistant', ...native, publicToolCalls: [{ id: str(data.callID || part.id), name: str(data.tool), ...ingest.shown('input', JSON.stringify(state.input ?? {}), full) }] },
+        detail: { role: 'assistant', ...native, publicToolCalls: [{ id: str(data.callID || part.id), name: str(data.tool), ...input }] },
       })
       lastOfMessage.set(part.message_id, ingest.events.at(-1)!)
       if (reply)
@@ -258,7 +260,7 @@ function projectOpenCode(ingest: Ingest, node: NodeDraft, doc: Json, rel: string
             toolCallId: str(data.callID || part.id),
             isError: reply.failed,
             ...(reply.exitCode !== undefined ? { exitCode: reply.exitCode } : {}),
-            ...ingest.shown('publicText', str(state[reply.field]), full),
+            ...(output === undefined ? {} : ingest.shown('publicText', str(output), full)),
             ...(end && state.time?.start ? { durationMs: Math.max(0, Number(state.time.end) - Number(state.time.start)) } : {}),
           },
         })

@@ -206,7 +206,7 @@ Each node's conversation comes from the first channel that holds it:
 3. `pi`: `trace/pi-sessions/**`, joined to the node whose spawned task digest equals the SHA-256 of the session's first user text as a JSON string.
 4. `bridge`: a retained cli-bridge export under `trace/bridge-sessions/`, joined to the node whose `materialized` receipt names the bridge session ID.
 5. `part`: the node's output blobs, collapsed to the final state of each part ID; Codex command items and Kimi tool results included.
-6. `root`: `root-stream.jsonl` for the root; text and reasoning deltas collapse into one block per turn, and a resumed attempt's replay of its predecessor is dropped (reported as a gap).
+6. `root` reads `root-stream.jsonl` in file order. Each attempt starts new text blocks and pairs replies with its own calls. An identical prefix of the preceding attempt is dropped only through the last point where every call has a reply. A gap records this decision. An explicit status or process exit takes precedence over an error field inside a tool's payload.
 7. `journal`: lifecycle events only.
 
 The other channels are listed in `sources` and never repeated as events.
