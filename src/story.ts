@@ -399,6 +399,12 @@ function isToolResult(event: RecordEvent): boolean {
   return event.kind === 'tool-result' || (event.kind === 'message' && event.detail.role === 'toolResult')
 }
 
+// A resumed attempt or a second native stream can restart its call counter.
+// Unscoped publications still pair by recorded node and call id.
+function replyKey(event: RecordEvent, callId: string): string {
+  return JSON.stringify([event.node, event.detail.stream, event.detail.attempt, callId])
+}
+
 function build(record: RunRecord): RecordStory {
   const byId = new Map(record.nodes.map((node) => [node.id, node]))
   // A session proven to be an agent's is that agent; a finding node holds recorded findings, never steps.
@@ -406,12 +412,11 @@ function build(record: RunRecord): RecordStory {
   const events = record.events.map((event, i) => ({ event, i, at: Date.parse(event.at) })).filter((item) => Number.isFinite(item.at))
   events.sort((a, b) => a.at - b.at || a.i - b.i)
 
-  // Results by the node that recorded them and their call id, in time order: harness call ids are unique within a
-  // session, not across a run, so two agents' calls with one id never share a result.
+  // Preserve FIFO ordering within the recording that issued the call.
   const results = new Map<string, RecordEvent[]>()
   for (const { event } of events) {
     if (!isToolResult(event) || event.detail.toolCallId === undefined) continue
-    const key = `${event.node}\0${event.detail.toolCallId}`
+    const key = replyKey(event, event.detail.toolCallId)
     const list = results.get(key)
     if (list) list.push(event)
     else results.set(key, [event])
@@ -446,7 +451,7 @@ function build(record: RunRecord): RecordStory {
       ids.forEach((callId, i) => {
         const call = published.get(callId)
         const name = call?.name ?? d.toolNames?.[i] ?? (d.toolNames?.length === 1 ? d.toolNames[0]! : 'tool')
-        const result = results.get(`${event.node}\0${callId}`)?.shift()
+        const result = results.get(replyKey(event, callId))?.shift()
         const step = makeStep(event, callId, i, ids.length, name, call?.input, call?.publicationNote ?? undefined, result, node, at, exact)
         steps.push(step)
         items.push({ type: 'step', node, at, exact, step })
