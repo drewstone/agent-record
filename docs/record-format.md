@@ -98,6 +98,18 @@ In that case the call and result link to the same event.
 Those files lack provenance for copied history and may omit structured arguments.
 Regenerate from retained sessions to recover those fields.
 
+### Codex tool outcomes
+
+For Codex rollouts the importer reads a command’s process header before clipping its reply.
+Only a measured process exit on `exec_command` or `write_stdin` sets `detail.exitCode`.
+For `exec` and `wait`, a failed script or a reported nonzero exit in a returned process chunk marks an error.
+A child’s exit code stays on its own chunk.
+
+On a reply, `detail.responseStatus` distinguishes `completed` and `error` from `running`, `terminated` and `unknown`.
+A script that finished with a child still running has an unknown final outcome unless a failure was recorded.
+An unresolved reply retains its output and event link with step outcome `none`.
+The story counts a missing reply only when there is no linked result event.
+
 ## Linked evidence
 
 Optional `artifacts`, `claims`, `verdicts`, `publications`, and `profileVersions` arrays describe one record without changing its existing nodes or events. A claim key is the pair `{pageSha256, claimId}`; a verdict's `subject` and a publication's `cites` use that same pair. Verdicts name an existing reviewer session node. Artifacts and profile versions may name an existing author node or event. Profile versions use `sha256:<hex>` digests and recorded parent digests. Omit a relation whose identifier was not recorded; do not join by title, timestamp, model or similar text.

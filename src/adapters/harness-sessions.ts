@@ -12,6 +12,7 @@ import { ID_SCHEME } from '../anchor.js'
 import { categoryOf, filesUnder, isoAt, num, sha, splitLines, str, type Json, type Line, type SessionReader, type WorkflowAgents } from './harness-reader.js'
 import { readClaudeBundle } from './claude.js'
 import { readCodexBundle } from './codex.js'
+import { codexOutcome } from './codex-outcome.js'
 import { readOpenCodeBundle } from './opencode.js'
 import { readBridgeBundle } from './bridge.js'
 import { readPiBundle } from './pi.js'
@@ -131,14 +132,17 @@ export function fromHarnessSessions(sessions: readonly HarnessSession[], options
       const copied = inherited(call)
       const base = { node: id, category: categoryOf(call.name, call.input), source: null }
       const input = call.inputText ?? (call.input == null ? undefined : str(call.input))
+      const outcome = call.result && session.harness === 'codex'
+        ? codexOutcome(call.name, call.result.output, call.result.isError)
+        : undefined
       events.push({ ...base, id: eventKey(id, 'tool', call.id), at, kind: copied ? 'context' : 'message', label: `assistant · ${call.name}`,
-        detail: { role: 'assistant', nativeMessageId: call.messageId, responseStatus: call.status,
+        detail: { role: 'assistant', nativeMessageId: call.messageId, responseStatus: outcome?.responseStatus ?? call.status,
           ...(copied ? { inherited: true } : {}), ...(start ? {} : { atBasis: 'carried' }),
           publicToolCalls: [{ id: call.id, name: call.name, ...(input !== undefined ? { input } : {}) }] } })
       if (!call.result) continue
       const durationMs = start && end ? Date.parse(end) - Date.parse(start) : undefined
       events.push({ ...base, id: eventKey(id, 'result', call.id), at: end ?? at, kind: copied ? 'context' : 'tool-result', label: `tool result · ${call.name}`,
-        detail: { role: 'toolResult', toolCallId: call.id, isError: call.result.isError,
+        detail: { role: 'toolResult', toolCallId: call.id, ...(outcome ?? { isError: call.result.isError }),
           ...(copied ? { inherited: true } : {}), ...(end ? {} : { atBasis: 'carried' }),
           ...(durationMs !== undefined && durationMs >= 0 ? { durationMs } : {}),
           ...(call.result.text != null ? { publicText: call.result.text } : {}) } })

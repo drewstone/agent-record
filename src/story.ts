@@ -87,6 +87,7 @@ export interface RecordStep {
   output?: string
   outputFormat?: TextFormat
   outputNote?: string
+  /** A reply with no terminal outcome keeps resultEventId and has outcome 'none'. */
   outcome: StepOutcome
   long: boolean
   published: boolean
@@ -560,6 +561,8 @@ function makeStep(event: RecordEvent, callId: string, i: number, calls: number, 
   const recorded = result?.detail.durationMs
   const durationMs = typeof recorded === 'number' && recorded > 0 && result?.detail.atBasis === undefined && exact ? recorded : undefined
   const output = result?.detail.publicText || undefined
+  const status = result?.detail.responseStatus
+  const unresolved = status === 'running' || status === 'terminated' || status === 'unknown'
   let described: Pick<RecordStep, 'action' | 'object' | 'objectMono' | 'command'> = { action: phrase }
   if (subject?.kind === 'command') described = { action: 'Ran', object: subject.text, objectMono: true, command: subject.text }
   else if (subject?.kind === 'path') described = { action: kind === 'write' ? 'Wrote' : kind === 'check' ? 'Checked' : 'Read', object: subject.text, objectMono: true }
@@ -582,7 +585,7 @@ function makeStep(event: RecordEvent, callId: string, i: number, calls: number, 
     ...(shown !== undefined ? { input: shown, inputFormat: textFormat(shown, true) } : {}), ...(input !== undefined && inputNote ? { inputNote } : {}),
     ...(output ? { output: textFormat(output, false) === 'json' ? pretty(output) : output, outputFormat: textFormat(output, false) } : {}),
     ...(output && result?.detail.publicationNote ? { outputNote: result.detail.publicationNote } : {}),
-    outcome: result ? (result.detail.isError ? 'error' : 'ok') : 'none',
+    outcome: result?.detail.isError ? 'error' : !result || unresolved ? 'none' : 'ok',
     long: durationMs !== undefined && durationMs >= LONG_STEP_MS,
     published: input !== undefined || !!output,
     callEventId: event.id, ...(result ? { resultEventId: result.id } : {}),
@@ -925,7 +928,8 @@ function summarize(record: RunRecord, agents: RecordAgent[], items: Item[], step
   const withHarness = new Set(agents.filter((agent) => agent.model && agent.harness).map((agent) => modelName(agent.model!)))
   const models = [...new Set(agents.filter((agent) => agent.model && (agent.harness || !withHarness.has(modelName(agent.model)))).map((agent) => `${modelName(agent.model!)}${agent.harness ? ` on ${harnessName(agent.harness)}` : ''}`))]
   const errors = steps.filter((step) => step.outcome === 'error').length
-  const noResult = steps.filter((step) => step.outcome === 'none').length
+  const noResult = steps.filter((step) => !step.resultEventId).length
+  const noOutcome = steps.filter((step) => step.resultEventId && step.outcome === 'none').length
 
   const leavesOut: string[] = []
   const shown = new Set(agents.map((agent) => agent.id))
@@ -936,6 +940,7 @@ function summarize(record: RunRecord, agents: RecordAgent[], items: Item[], step
   const bare = steps.length - steps.filter((step) => step.published).length
   if (bare) leavesOut.push(`${bare} of ${plural(steps.length, 'step')} keep their tool, time and outcome but not their input or output.`)
   if (noResult) leavesOut.push(`${plural(noResult, 'call')} ${noResult === 1 ? 'has' : 'have'} no result in the record, so ${noResult === 1 ? 'it has' : 'they have'} no outcome or duration.`)
+  if (noOutcome) leavesOut.push(`${plural(noOutcome, 'reply', 'replies')} ${noOutcome === 1 ? 'has' : 'have'} no recorded final outcome.`)
   if (errors && !steps.some((step) => step.outcome === 'error' && step.output)) leavesOut.push('The error text of failed steps is not published.')
   if (costs.length && costs.length < captured.length) leavesOut.push(`Cost is recorded for ${costs.length} of ${plural(captured.length, 'agent')}.`)
   else if (!costs.length && steps.length) leavesOut.push('The record keeps no cost.')
