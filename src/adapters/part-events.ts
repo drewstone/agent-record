@@ -41,10 +41,20 @@ const content = (path: (string | number)[], value: Json, text?: string): Content
 // Runtime's sandbox-executor-output preserves the native status on a failed
 // tool. Keep the selected field so a clipped reply still opens its source.
 const terminalFailure = /^(error|errored|failed|failure|cancelled|canceled|timeout|timed_out)$/i
-export function toolReply(state: Json): { failed: boolean; field: 'output' | 'error' | 'message' } | undefined {
-  if (state?.status === 'completed') return { failed: false, field: 'output' }
-  if (typeof state?.status !== 'string' || !terminalFailure.test(state.status)) return
-  return { failed: true, field: state.error != null ? 'error' : state.message != null ? 'message' : 'output' }
+export function toolReply(tool: unknown, state: Json): { failed: boolean; field: 'output' | 'error' | 'message'; exitCode?: number } | undefined {
+  const completed = state?.status === 'completed'
+  if (!completed && (typeof state?.status !== 'string' || !terminalFailure.test(state.status))) return
+  // OpenCode's bash tool can finish normally after a command failed. Only
+  // an explicit null means timeout or abort. Omission carries no exit code.
+  // https://github.com/anomalyco/opencode/blob/v1.19.6/packages/opencode/src/tool/shell.ts#L505-L551
+  const exit = tool === 'bash' ? state.metadata?.exit : undefined
+  const code = exit === undefined ? state.metadata?.exitCode : exit
+  const observed = Number.isSafeInteger(code)
+  return {
+    failed: !completed || exit === null || (observed && code !== 0),
+    field: completed ? 'output' : state.error != null ? 'error' : state.message != null ? 'message' : 'output',
+    ...(observed ? { exitCode: code } : {}),
+  }
 }
 
 /** Collapse updates by native identity, keeping the final frame and its first recorded clock. */
@@ -74,13 +84,20 @@ function collect(node: Json, frames: Iterable<NativeFrame>) {
 }
 
 /** Calls from different harnesses share emission and clipping semantics, not a second parser. */
-function toolDrafts(frame: NativeFrame, at: string | undefined, name: string, id: string, native: string, input: Content, result: Content | undefined, options: { category: string; error: boolean; end?: string; duration?: number; carried?: boolean; marked?: boolean }): Draft[] {
+type ToolOptions = {
+  category: string; error: boolean; exitCode?: number
+  end?: string; duration?: number; carried?: boolean; marked?: boolean
+}
+function toolDrafts(frame: NativeFrame, at: string | undefined, name: string, id: string, native: string,
+  input: Content, result: Content | undefined, options: ToolOptions): Draft[] {
   const base = { frame, at, category: options.category }, nativeRecordId = native
   const call: Draft = { ...base, kind: 'message', label: `assistant · ${name}`, ...(options.marked ? { item: 0 } : {}), input,
     detail: { role: 'assistant', nativeRecordId, publicToolCalls: [{ id, name, input: input.text ?? JSON.stringify(input.value) }] } }
   if (!result) return [call]
   return [call, { ...base, at: options.end ?? at, kind: 'tool-result', item: 1, label: `tool result · ${name}`, body: result,
-    detail: { role: 'toolResult', nativeRecordId, toolCallId: id, isError: options.error, publicText: result.text ?? str(result.value), ...(options.duration !== undefined ? { durationMs: options.duration } : {}), ...(options.carried ? { atBasis: 'carried' } : {}) } }]
+    detail: { role: 'toolResult', nativeRecordId, toolCallId: id, isError: options.error, publicText: result.text ?? str(result.value),
+      ...(options.exitCode !== undefined ? { exitCode: options.exitCode } : {}),
+      ...(options.duration !== undefined ? { durationMs: options.duration } : {}), ...(options.carried ? { atBasis: 'carried' } : {}) } }]
 }
 
 function partDrafts(node: Json, seen: Seen, roles: Map<string, string>, categoryOf?: (name: string, input: unknown) => string): Draft[] {
@@ -92,11 +109,12 @@ function partDrafts(node: Json, seen: Seen, roles: Map<string, string>, category
       detail: { role, nativeRecordId: id, [part.type === 'text' ? 'publicText' : 'reasoning']: text, ...(part.time?.start ? {} : { atBasis: 'carried' }) } }] : []
   }
   if (part.type !== 'tool') return []
-  const state = part.state ?? {}, name = str(part.tool), reply = toolReply(state)
+  const state = part.state ?? {}, name = str(part.tool), reply = toolReply(name, state)
   const started = num(state.time?.start), start = started ?? firstMs, end = num(state.time?.end)
   // A duration is the part's own start and end; the clock of the frame that first showed the part measures nothing.
   return toolDrafts(frame, at, name, str(part.callID || id), id, content(['data', 'part', 'state', 'input'], state.input ?? {}), reply && at ? content(['data', 'part', 'state', reply.field], state[reply.field]) : undefined,
-    { category: categoryOf?.(name, state.input) ?? 'other', error: reply?.failed ?? false, marked: !!reply, end: isoAt(end ?? start ?? undefined) ?? node.start,
+    { category: categoryOf?.(name, state.input) ?? 'other', error: reply?.failed ?? false, exitCode: reply?.exitCode,
+      marked: !!reply, end: isoAt(end ?? start ?? undefined) ?? node.start,
       ...(end !== undefined && started !== undefined ? { duration: Math.max(0, end - started) } : {}) })
 }
 
@@ -107,7 +125,8 @@ function codexDrafts(node: Json, seen: Seen, categoryOf?: (name: string, input: 
   const input = item.type === 'command_execution' ? { command: item.command } : item.type === 'web_search' ? { query: item.query } : item.type === 'file_change' ? { changes: item.changes } : item.arguments ?? {}
   const path = ['data', 'event', 'item']
   return toolDrafts(frame, at, name, str(item.id), str(item.id), content(path, item, JSON.stringify(input)), content(path, item, str(item.aggregated_output ?? item.result ?? item.output ?? item.status)),
-    { category: categoryOf?.(name, input) ?? 'other', error: typeof item.exit_code === 'number' && item.exit_code !== 0 || item.status === 'failed', marked: true, carried: true })
+    { category: categoryOf?.(name, input) ?? 'other', error: typeof item.exit_code === 'number' && item.exit_code !== 0 || item.status === 'failed',
+      exitCode: Number.isSafeInteger(item.exit_code) ? item.exit_code : undefined, marked: true, carried: true })
 }
 
 function extraDraft(node: Json, extra: ReturnType<typeof collect>['extras'][number]): Draft | undefined {

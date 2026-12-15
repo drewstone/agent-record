@@ -233,7 +233,7 @@ function projectOpenCode(ingest: Ingest, node: NodeDraft, doc: Json, rel: string
       const start = isoAt(state.time?.start) ?? at
       const end = isoAt(state.time?.end)
       const category = categoryOf(str(data.tool), state.input)
-      const reply = toolReply(state)
+      const reply = toolReply(data.tool, state)
       ingest.emit({
         node: node.id,
         at: start,
@@ -257,6 +257,7 @@ function projectOpenCode(ingest: Ingest, node: NodeDraft, doc: Json, rel: string
             ...native,
             toolCallId: str(data.callID || part.id),
             isError: reply.failed,
+            ...(reply.exitCode !== undefined ? { exitCode: reply.exitCode } : {}),
             ...ingest.shown('publicText', str(state[reply.field]), full),
             ...(end && state.time?.start ? { durationMs: Math.max(0, Number(state.time.end) - Number(state.time.start)) } : {}),
           },
