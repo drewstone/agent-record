@@ -1,9 +1,9 @@
-import { StrictMode, useEffect, useMemo, useRef, useState } from 'react'
+import { StrictMode, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { parseRecord, type RunRecord } from '@drewstone/agent-record/record'
 import { fromResearchPublication } from '@drewstone/agent-record/adapters/research-publication'
 import { Gantt, LIVE_SERIES } from '@tangle-network/charts/react'
-import { AgentTree, Conversation, indexRecord, withPrompts } from '@tangle-network/sandbox-ui/run/record'
+import { AgentRecord } from '@tangle-network/sandbox-ui/record'
 import './style.css'
 import { publicationIds, readPublication } from './publications.js'
 
@@ -12,19 +12,24 @@ const clock = (at: number) => new Date(at).toISOString().slice(11, 19)
 
 /** The example composes public owners; it holds no private chart or transcript renderer. */
 function Viewer({ record }: { record: RunRecord }) {
-  const index = useMemo(() => indexRecord(withPrompts(record)), [record])
-  const [chosen, choose] = useState(index.actors[0]?.id ?? '')
+  const [actor, choose] = useState(record.events[0]?.node ?? record.nodes[0]?.id)
   const [selected, select] = useState<string>()
-  const actor = index.actors.some(node => node.id === chosen) ? chosen : index.actors[0]?.id ?? ''
-  const events = index.byActor.get(actor) ?? []
+  const events = record.events.filter(event => event.node === actor)
+  const current = events.find(event => event.id === selected)
   const colors = Object.fromEntries([...new Set(events.map(event => event.category))].map((category, i) => [category, LIVE_SERIES[i % LIVE_SERIES.length]!]))
   const lanes = events.map(event => ({ id: event.id, label: event.label, spans: [{ start: Date.parse(event.at), end: Date.parse(event.end ?? event.at), state: event.category, note: `${event.category} · ${event.at}` }] }))
   return <section className="demo-viewer" aria-label="Recorded activity">
-    <AgentTree index={index} actor={actor} cutoff={index.end} select={id => { choose(id); select(undefined) }} />
+    <label>Timeline node <select value={actor} onChange={event => { choose(event.target.value); select(undefined) }}>
+      {record.nodes.map(node => <option key={node.id} value={node.id}>{node.label}</option>)}
+    </select></label>
     <p>Recorded timestamps are points; only events with a recorded end have duration. Select an event to open its conversation and source.</p>
     <Gantt lanes={lanes} colors={colors} axis={clock} span={(start, end) => end === start ? 'Timestamp only' : `${((end - start) / 1000).toFixed(2)} s`} selectedId={selected} onSelect={select} maxHeight={360} />
-    <Conversation index={index} actor={actor} cutoff={index.end} query="" category="all" selected={selected} />
-    {selected && <details className="demo-source" open><summary>Recorded source</summary><pre>{JSON.stringify(index.byEvent.get(selected)?.source ?? { status: 'Source not recorded' }, null, 2)}</pre></details>}
+    {current && <details className="demo-source" open><summary>Recorded source</summary><pre>{JSON.stringify(current.source ?? { status: 'Source not recorded' }, null, 2)}</pre></details>}
+    <AgentRecord records={[record]} selection={{ runId: record.runId, eventId: selected }} onSelectionChange={selection => {
+      const event = record.events.find(item => item.id === selection.eventId)
+      if (event) choose(event.node)
+      select(event?.id)
+    }} />
   </section>
 }
 
