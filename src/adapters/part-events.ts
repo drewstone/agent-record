@@ -26,12 +26,18 @@ export type Take = (text: string, path: (string | number)[], value: Json) => Tex
 type CategoryOf = (name: string, input: unknown) => string
 interface NativeFrame { where?: Json; row?: PartEventRow }
 type Draft = { firstSeq?: number; frame: NativeFrame; at?: string; kind: string; category: string; label: string; detail: Json; item?: number; body?: Text; input?: Text }
-type Seen = { part: Json; frame: NativeFrame; firstMs: number | null; firstSeq?: number }
+type Seen = { part: Json; frame: NativeFrame; firstMs: number | null; firstSeq?: number; item?: number }
+/** Where one reply starts in the text of its part, and when it was first recorded. */
+export type Reply = { from: number; ms: number | null }
+/** A text part as last recorded: its length and last characters, the replies in it, which message holds the last, and the calls seen by then. */
+type Told = { length: number; tail: string; replies: Reply[]; item: number; calls: number }
+/** Enough of a text's end to tell a longer one that continues it from a rewritten one. */
+const TAIL = 64
 
 /** What the record shows of a part: its identity, clocks and bodies. Anything else in the frame can be dropped. */
-function takePart(part: Json, take: Take, categoryOf?: CategoryOf): Json {
+function takePart(part: Json, take: Take, categoryOf?: CategoryOf, text = str(part.text)): Json {
   const { id, messageID, type, time } = part
-  if (type === 'text' || type === 'reasoning') return { id, messageID, type, time, body: take(str(part.text), ['data', 'part', 'text'], str(part.text)) }
+  if (type === 'text' || type === 'reasoning') return { id, messageID, type, time, body: take(text, ['data', 'part', 'text'], str(part.text)) }
   if (type !== 'tool') return { id, messageID, type }
   const state = part.state ?? {}, name = str(part.tool), field = state.status === 'error' ? 'error' : 'output', input = state.input ?? {}
   return { id, messageID, type, name, callID: part.callID, error: state.status === 'error', time: state.time, category: categoryOf?.(name, state.input) ?? 'other',
@@ -39,9 +45,10 @@ function takePart(part: Json, take: Take, categoryOf?: CategoryOf): Json {
     result: state.status === 'completed' || state.status === 'error' ? take(str(state[field]), ['data', 'part', 'state', field], state[field]) : undefined }
 }
 
+const CODEX_CALLS = ['command_execution', 'mcp_tool_call', 'web_search', 'file_change']
 function takeCodexItem(item: Json, take: Take, categoryOf?: CategoryOf): Json {
   const { id, type } = item, path = ['data', 'event', 'item']
-  if (!['command_execution', 'mcp_tool_call', 'web_search', 'file_change'].includes(type)) return { id }
+  if (!CODEX_CALLS.includes(type)) return { id }
   const name = type === 'mcp_tool_call' ? str(item.tool ?? item.name) : type
   const input = type === 'command_execution' ? { command: item.command } : type === 'web_search' ? { query: item.query } : type === 'file_change' ? { changes: item.changes } : item.arguments ?? {}
   return { id, name, category: categoryOf?.(name, input) ?? 'other', error: typeof item.exit_code === 'number' && item.exit_code !== 0 || item.status === 'failed',
@@ -63,11 +70,40 @@ export class Parts {
   readonly codex = new Map<string, Seen>()
   readonly extras: { frame: NativeFrame; at: number | null; kind: string; data: Json }[] = []
   done: Json = null
+  private readonly told = new Map<string, Told>()
+  private calls = 0
   private clock: number | null
   private readonly categoryOf?: CategoryOf
   constructor(start: string | undefined, categoryOf?: CategoryOf) {
     this.clock = start ? Date.parse(start) : null
     this.categoryOf = categoryOf
+  }
+  /** The replies of a text part `length` long, or none when another length of it was recorded last. */
+  replies(id: string, length: number): Reply[] {
+    const told = this.told.get(id)
+    return told?.length === length ? told.replies : []
+  }
+  /**
+   * One text part can hold every reply of a turn: Claude Code's streams send one id whose text only grows. A reply ends where
+   * a tool call begins, so the text a later row brings is another message with its own clock. Until then the last revision wins.
+   */
+  private say(part: Json, frame: NativeFrame, take: Take) {
+    const text = str(part.text), told = this.told.get(part.id), last = told?.replies.at(-1)
+    const grows = !!told && text.startsWith(told.tail, told.length - told.tail.length)
+    const added = !!text.slice(grows ? told.length : 0).trim(), another = !!told?.length && added && told.calls !== this.calls
+    const from = another ? (grows ? told.length : 0) : last && last.from < text.length ? last.from : 0
+    const reply = { from, ms: last && !another ? last.ms : this.clock }, before = another ? (grows ? told.replies : []) : told?.replies.slice(0, -1) ?? []
+    const replies = [...before, reply], item = (told?.item ?? 0) + (another ? 1 : 0)
+    this.told.set(part.id, { length: text.length, tail: text.slice(-TAIL), replies, item, calls: added || !told ? this.calls : told.calls })
+    this.put(part, frame, take, text.slice(from), item, reply.ms)
+  }
+  /** A finished output keeps only the last state of a part. The stream that recorded the same text says where its replies start. */
+  tell(part: Json, frame: NativeFrame, take: Take, replies: Reply[]) {
+    for (const [item, { from, ms }] of replies.entries()) this.put(part, frame, take, str(part.text).slice(from, replies[item + 1]?.from), item, ms)
+  }
+  private put(part: Json, frame: NativeFrame, take: Take, text: string, item: number, firstMs: number | null) {
+    const key = item ? `${part.id}\0${item}` : part.id
+    this.parts.set(key, { part: takePart(part, take, undefined, text), frame, firstMs, firstSeq: this.parts.get(key)?.firstSeq ?? frame.row?.seq, ...(item ? { item } : {}) })
   }
   add(event: Json, frame: NativeFrame, take: Take, at?: string) {
     const { parts, codex, categoryOf } = this, data = event?.data ?? {}, recorded = isoAt(at)
@@ -77,11 +113,14 @@ export class Parts {
     else if (event?.type === 'message.part.updated' && data.part?.id) {
       const part = data.part, time = num(part.state?.time?.start) ?? num(part.time?.start), seen = parts.get(part.id)
       if (time !== undefined) this.clock = Math.max(this.clock ?? 0, time)
-      parts.set(part.id, { part: takePart(part, take, categoryOf), frame, firstMs: seen?.firstMs ?? this.clock, firstSeq: seen?.firstSeq ?? frame.row?.seq })
+      if (part.type === 'tool' && !seen) this.calls++
+      if (part.type === 'text') this.say(part, frame, take)
+      else parts.set(part.id, { part: takePart(part, take, categoryOf), frame, firstMs: seen?.firstMs ?? this.clock, firstSeq: seen?.firstSeq ?? frame.row?.seq })
       const end = num(part.state?.time?.end) ?? num(part.time?.end)
       if (end !== undefined) this.clock = Math.max(this.clock ?? 0, end)
     } else if (event?.type === 'raw' && data.event?.type === 'item.completed' && data.event.item?.id) {
       const item = data.event.item
+      if (CODEX_CALLS.includes(item.type) && !codex.has(item.id)) this.calls++
       codex.set(item.id, { part: takeCodexItem(item, take, categoryOf), frame, firstMs: this.clock, firstSeq: codex.get(item.id)?.firstSeq ?? frame.row?.seq })
     } else if (event?.type === 'raw' && data.event?.role === 'tool' && typeof data.event.tool_call_id === 'string') extra('tool-result', takeToolReply(data.event, take))
     else if (event?.type === 'raw' && data.event?.type === 'rate_limit_event') extra('rate-limit', data.event.rate_limit_info ?? {})
@@ -103,12 +142,12 @@ function toolDrafts({ frame, part }: Seen, at: string | undefined, id: string, r
 }
 
 function partDrafts(node: Json, seen: Seen, roles: Map<string, string>): Draft[] {
-  const { part, frame, firstMs } = seen, role = roles.get(part.messageID) === 'user' ? 'user' : 'assistant'
-  const start = num(part.time?.start) ?? firstMs, end = num(part.time?.end), at = isoAt(start ?? undefined) ?? node.start
+  const { part, frame, firstMs, item } = seen, role = roles.get(part.messageID) === 'user' ? 'user' : 'assistant'
+  const native = item ? undefined : num(part.time?.start), start = native ?? firstMs, end = num(part.time?.end), at = isoAt(start ?? undefined) ?? node.start
   if (part.type === 'text' || part.type === 'reasoning') {
     const { body } = part
-    return body ? [{ frame, at, kind: 'message', category: 'reasoning', label: role, body,
-      detail: { role, nativeRecordId: part.id, [part.type === 'text' ? 'publicText' : 'reasoning']: body, ...(part.time?.start ? {} : { atBasis: 'carried' }) } }] : []
+    return body ? [{ frame, at, kind: 'message', category: 'reasoning', label: role, body, ...(item ? { item } : {}),
+      detail: { role, nativeRecordId: part.id, [part.type === 'text' ? 'publicText' : 'reasoning']: body, ...(native ? {} : { atBasis: 'carried' }) } }] : []
   }
   if (part.type !== 'tool') return []
   return toolDrafts(seen, at, str(part.callID || part.id), at ? part.result : undefined,

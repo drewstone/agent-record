@@ -9,7 +9,7 @@ import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, rea
 import { join } from 'node:path'
 import { zstdDecompressSync } from 'node:zlib'
 import type { BundleSession, Ingest, NodeDraft } from './agent-runtime.js'
-import { Cut, num, Parts, type Json, type Text } from './part-events.js'
+import { Cut, num, Parts, str, type Json, type Reply, type Take, type Text } from './part-events.js'
 
 export { isoAt, num, str, type Json } from './part-events.js'
 export type Source = { path: string; sha256: string; bytes: number; line?: number; pointer?: string; label?: string }
@@ -417,17 +417,23 @@ export class PartLines extends CuttingLines {
     super(maxText)
     this.parts = new Parts(start, categoryOf)
   }
-  protected take(row: Line, cut: (text: string) => Text) { this.parts.add(row.value, { where: { line: row.line } }, cut) }
+  protected take(row: Line, cut: (text: string) => Text) { this.parts.add(row.value, { where: { line: row.line } }, cut, row.value.at) }
 }
 
-/** The parts of a saved output's event list, each cut body anchored to its place in that JSON document. */
-export function outputParts(events: Json[], start: string | undefined, maxText: number) {
+/** The parts of a saved output's event list, each cut body anchored to its place in that JSON document. `replies` divides a text
+ *  that a stream recorded as it grew. */
+export function outputParts(events: Json[], start: string | undefined, maxText: number, replies: (id: string, length: number) => Reply[]) {
   const parts = new Parts(start, categoryOf)
-  for (const [index, event] of events.entries())
-    parts.add(event, { where: { pointer: pointerOf('events', index) } }, (text, path, value) => {
+  for (const [index, event] of events.entries()) {
+    const frame = { where: { pointer: pointerOf('events', index) } }, part = event?.type === 'message.part.updated' ? event.data?.part : undefined
+    const take: Take = (text, path, value) => {
       const shown = cutText(text, maxText)
       return shown ? new Cut(shown.text, shown.bytes, { pointer: pointerOf('events', index, ...path), ...digestOf(value) }) : text
-    })
+    }
+    const told = part?.type === 'text' && part.id ? replies(part.id, str(part.text).length) : []
+    if (told.length > 1) parts.tell(part, frame, take, told)
+    else parts.add(event, frame, take)
+  }
   return parts
 }
 

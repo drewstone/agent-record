@@ -366,12 +366,15 @@ export class Ingest {
     }
   }
 
-  /** A finished agent's saved output, as its parts. The output never changes, so a running run parses it once. */
-  output(ref: string, start: string | undefined) {
+  /** A finished agent's saved output, as its parts. Neither it nor the finished streams it came from change, so a running run
+   *  parses it once. The output has no clock for a reply, so a text it shares with a stream is divided as the stream recorded it. */
+  output(ref: string, node: NodeDraft) {
     const hex = hexOf(ref)
     if (!hex) return null
     const rel = `blobs/sha256-${hex}.json`, abs = join(this.runDir, rel)
     if (!existsSync(abs)) return null
+    const streams = this.liveStreams(node)
+    const replies = (id: string, length: number) => streams.map(stream => stream.reader.parts.replies(id, length)).find(found => found.length) ?? []
     const make = ({ bytes, sha256 }: { bytes: Buffer; sha256: string }) => {
       this.checkListed(rel, sha256)
       let value: Json
@@ -380,9 +383,9 @@ export class Ingest {
       } catch {
         return null
       }
-      return Array.isArray(value?.events) ? { rel, sha256, bytes: bytes.length, parts: outputParts(value.events, start, this.maxText) } : null
+      return Array.isArray(value?.events) ? { rel, sha256, bytes: bytes.length, parts: outputParts(value.events, node.start, this.maxText, replies) } : null
     }
-    return this.files.derive ? this.files.derive(abs, `parts\0${this.maxText}\0${start ?? ''}`, make) : make(this.files.read(abs))
+    return this.files.derive ? this.files.derive(abs, `parts\0${this.maxText}\0${node.start ?? ''}\0${streams.map(stream => stream.sha256).join()}`, make) : make(this.files.read(abs))
   }
 
   // ----- run input -----
@@ -592,10 +595,8 @@ export class Ingest {
   /** A node's Sandbox session event stream as recorded (the final state of each part id): its live view while it runs, and
    *  after it settles only when no other channel holds its conversation, so one turn is never shown from two. */
   readLiveStream(node: NodeDraft, reason = 'live-stream-until-settled') {
-    const dir = `${LIVE_STREAM}/${encodeURIComponent(node.id)}`
     let produced = 0
-    for (const rel of this.liveStreamFiles(dir)) {
-      const { reader, ...digest } = this.lines(rel, `parts\0${node.start ?? ''}`, () => new PartLines(node.start, this.maxText))
+    for (const { rel, reader, ...digest } of this.liveStreams(node)) {
       if (!this.claim(digest.sha256, node.id, rel)) continue
       this.addSource({ path: rel, ...digest })
       produced += projectParts(this, node, rel, digest, reader.parts)
@@ -603,6 +604,12 @@ export class Ingest {
     if (!produced) return false
     node.capture = { channel: 'live', status: 'lossy', reason }
     return true
+  }
+
+  /** A node's recorded streams, each read once by its own reader. */
+  liveStreams(node: NodeDraft) {
+    return this.liveStreamFiles(`${LIVE_STREAM}/${encodeURIComponent(node.id)}`)
+      .map(rel => ({ rel, ...this.lines(rel, `parts\0${node.start ?? ''}`, () => new PartLines(node.start, this.maxText)) }))
   }
 
   /** A node's stream files. Discovery keeps a finished one as `<execution>.jsonl.zst`, one zstd frame of the same bytes; it is
@@ -623,7 +630,7 @@ export class Ingest {
   readParts(node: NodeDraft) {
     let produced = 0
     for (const ref of node.outRefs) {
-      const output = this.output(ref, node.start)
+      const output = this.output(ref, node)
       if (!output) continue
       const { rel, parts, ...digest } = output
       this.addSource({ path: rel, ...digest })
