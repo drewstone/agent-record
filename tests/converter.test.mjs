@@ -248,7 +248,7 @@ test('a running node shows its live event stream, one row per part in its final 
   writeFileSync(live, readFileSync(live, 'utf8') + jsonl(rows))
   const replies = (record) => childEvents(record).filter((event) => event.detail.nativeRecordId === 'p-text')
   const said = replies(ingestRun(run, { runId: 'run-n', native }).record)
-  assert.deepEqual(said.map((event) => event.at), [at(5), at(7), at(9)])
+  assert.deepEqual(said.map((event) => Date.parse(event.at)), [ms(5), ms(7), ms(9)])
   assert.deepEqual([said[0].detail.publicText, said[2].detail.publicText], ['I am looking.', 'It holds.'])
   assert.equal(said[1].detail.clip.bytes, Buffer.byteLength(long))
   // The finished output holds only the last state of that part and no clock, so the stream still says who said what when.
