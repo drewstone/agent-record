@@ -387,12 +387,13 @@ export function hashFile(abs: string) {
 export function cutText(text: string, maxText: number) {
   const bytes = Buffer.byteLength(text)
   if (bytes <= maxText) return null
-  const buffer = Buffer.from(text, 'utf8'), head = Math.floor(maxText * 0.75)
-  return { text: `${utf8Slice(buffer, 0, head)}\n\n…\n\n${utf8Slice(buffer, bytes - (maxText - head), bytes)}`, bytes }
+  // A character is at least one byte, so each end is in that many characters: a body of megabytes is never copied whole.
+  const head = Math.floor(maxText * 0.75), tail = maxText - head, last = Buffer.from(text.slice(-tail - 1))
+  return { text: `${utf8Slice(Buffer.from(text.slice(0, head + 1)), 0, head)}\n\n…\n\n${utf8Slice(last, last.length - tail, last.length)}`, bytes }
 }
 export const digestOf = (value: Json): FileDigest => {
-  const bytes = Buffer.from(typeof value === 'string' ? value : JSON.stringify(value), 'utf8')
-  return { sha256: sha(bytes), bytes: bytes.length }
+  const text = typeof value === 'string' ? value : JSON.stringify(value)
+  return { sha256: sha(text), bytes: Buffer.byteLength(text) }
 }
 
 /** Reads a stream's lines and lets each go: a body too long to show is cut, and its line's digest says where the rest is. */
