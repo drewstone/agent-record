@@ -239,6 +239,30 @@ test('a running node shows its live event stream, one row per part in its final 
   assert.equal(events[1].detail.publicToolCalls[0].input, '{"command":"ls"}')
   assert.equal(events[2].detail.publicText, 'notes.md')
   assert.equal(events[2].detail.durationMs, 1000)
+  // Claude Code's streams put every reply of a turn in one part whose text only grows. A tool call ends a reply.
+  const live = join(run, `evidence/live-stream/${encodeURIComponent('run-n:s0')}/exec.jsonl`)
+  const row = (s, value) => ({ ...part(s, value), at: at(s) }), says = (s, text) => row(s, { id: 'p-text', type: 'text', text })
+  const call = (s) => row(s, { id: `p-call-${s}`, type: 'tool', tool: 'Bash', callID: `t${s}`, state: { status: 'completed', input: {}, output: 'ok', time: { start: ms(s), end: ms(s) } } })
+  const long = 'The panels are on. '.repeat(1200)
+  const rows = [says(5, 'I am looking'), says(5, 'I am looking.'), call(6), says(7, `I am looking.${long}`), call(8), says(9, `I am looking.${long}It holds.`)]
+  writeFileSync(live, readFileSync(live, 'utf8') + jsonl(rows))
+  const replies = (record) => childEvents(record).filter((event) => event.detail.nativeRecordId === 'p-text')
+  const said = replies(ingestRun(run, { runId: 'run-n', native }).record)
+  assert.deepEqual(said.map((event) => event.at), [at(5), at(7), at(9)])
+  assert.deepEqual([said[0].detail.publicText, said[2].detail.publicText], ['I am looking.', 'It holds.'])
+  assert.equal(said[1].detail.clip.bytes, Buffer.byteLength(long))
+  // The finished output holds only the last state of that part and no clock, so the stream still says who said what when.
+  const output = JSON.stringify({ events: [call(6), call(8), says(9, `I am looking.${long}It holds.`)].map(({ at: _at, ...event }) => event) })
+  mkdirSync(join(run, 'blobs'), { recursive: true })
+  writeFileSync(join(run, `blobs/sha256-${sha(output)}.json`), output)
+  rmSync(join(run, 'evidence/native-index.jsonl'))
+  writeFileSync(join(run, 'spawn-journal.jsonl'), readFileSync(join(run, 'spawn-journal.jsonl'), 'utf8') + jsonl([
+    { kind: 'event', root: 'run-n', event: { kind: 'settled', id: 'run-n:s0', at: at(10), status: 'done', outRef: `sha256:${sha(output)}` } }]))
+  for (const files of [undefined, createFileCache()]) {
+    const record = ingestRun(run, { runId: 'run-n', ...(files ? { files } : {}) }).record
+    assert.equal(record.nodes.find((node) => node.id === 'run-n:s0').capture.channel, 'part')
+    assert.deepEqual(replies(record).map((event) => [event.at, event.detail.publicText]), said.map((event) => [event.at, event.detail.publicText]))
+  }
 })
 
 test('a file cache shared across conversions never changes the record, and a changed file is read again', (t) => {
