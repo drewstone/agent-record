@@ -5,10 +5,11 @@
  * opencode.ts anchors JSON Pointers into one document instead.
  */
 import { createHash } from 'node:crypto'
-import { closeSync, openSync, readFileSync, readSync, readdirSync, statSync } from 'node:fs'
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, readdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
+import { zstdDecompressSync } from 'node:zlib'
 import type { BundleSession, Ingest, NodeDraft } from './agent-runtime.js'
-import { num, type Json } from './part-events.js'
+import { Cut, num, Parts, type Json, type Text } from './part-events.js'
 
 export { isoAt, num, str, type Json } from './part-events.js'
 export type Source = { path: string; sha256: string; bytes: number; line?: number; pointer?: string; label?: string }
@@ -82,6 +83,18 @@ export interface Line {
  * string V8 can hold (about 512 MiB) still converts. Lines `keep` rejects (outside a bundle's line window) are
  * neither decoded nor parsed.
  */
+function lineOf(bytes: Buffer, line: number): Line | null {
+  let raw = bytes.toString('utf8')
+  if (raw.endsWith('\r')) raw = raw.slice(0, -1)
+  if (!raw.trim()) return null
+  let value: Json
+  try {
+    value = JSON.parse(raw)
+  } catch {
+    value = undefined
+  }
+  return { line, raw, value }
+}
 export function* splitLines(bytes: Buffer, keep?: (line: number) => boolean): Generator<Line> {
   let start = 0
   let line = 1
@@ -89,17 +102,8 @@ export function* splitLines(bytes: Buffer, keep?: (line: number) => boolean): Ge
     let end = bytes.indexOf(0x0a, start)
     if (end < 0) end = bytes.length
     if (!keep || keep(line)) {
-      let raw = bytes.toString('utf8', start, end)
-      if (raw.endsWith('\r')) raw = raw.slice(0, -1)
-      if (raw.trim()) {
-        let value: Json
-        try {
-          value = JSON.parse(raw)
-        } catch {
-          value = undefined
-        }
-        yield { line, raw, value }
-      }
+      const row = lineOf(bytes.subarray(start, end), line)
+      if (row) yield row
     }
     start = end + 1
     line++
@@ -190,22 +194,139 @@ export type WorkflowAgents = Map<string, { node: string; rel: string; line: numb
 /** One harness's sessions in a bundle: the node a session becomes (found or created), with its file read onto it. */
 export type SessionReader = (main: Ingest, session: BundleSession, agents: WorkflowAgents) => NodeDraft
 
-/** Reads a file's bytes and sha256. */
+/** What a line file's reader makes of it, one line at a time in file order. It must keep nothing of a line but what it shows. */
+export interface LineReader { line(row: Line): void }
+export type FileDigest = { sha256: string; bytes: number }
+
+/** Reads files for a conversion. `createFileCache` is the implementation; a cache with `read` alone gives whole files. */
 export interface FileCache {
   read(abs: string): { bytes: Buffer; sha256: string }
+  /** A file's digest, without its bytes. */
+  digest?(abs: string): FileDigest
+  /** What `make` returns for a file, kept while the file is unchanged. Its bytes are not. */
+  derive?<T>(abs: string, key: string, make: (file: { bytes: Buffer; sha256: string }) => T): T
+  /** A line file given to the reader `make` returns. A file that grew gives that same reader only its new lines. */
+  lines?<T extends LineReader>(abs: string, key: string, make: () => T): FileDigest & { reader: T }
 }
 
+const statKey = (stats: { dev: number; ino: number; size: number; mtimeMs: number; ctimeMs: number }) => `${stats.dev}:${stats.ino}:${stats.size}:${stats.mtimeMs}:${stats.ctimeMs}`
+
+/** A line file read up to `bytes`: its running hash, its last bytes, and the reader that has its complete lines. */
+class Followed {
+  bytes = 0
+  mtimeMs = 0
+  stat = ''
+  private readonly hash = createHash('sha256')
+  private edge = Buffer.alloc(0)
+  private line = 1
+  /** The bytes after the last newline. A last line that is already a whole object is given to the reader at once. */
+  private rest: Buffer[] = []
+  private restGiven = false
+  constructor(readonly dev: number, readonly ino: number, readonly key: string | null, readonly reader: LineReader | null) {}
+
+  digest(): FileDigest { return { sha256: this.hash.copy().digest('hex'), bytes: this.bytes } }
+
+  /** The file still starts with what was read: a log only grows, and a rewritten one differs where the last read ended. */
+  continues(fd: number, size: number) {
+    if (size < this.bytes) return false
+    const now = Buffer.allocUnsafe(this.edge.length)
+    readFully(fd, now, this.bytes - now.length)
+    if (!now.equals(this.edge)) return false
+    if (!this.restGiven || size === this.bytes) return true
+    const next = Buffer.allocUnsafe(1)
+    readFully(fd, next, this.bytes)
+    return next[0] === 0x0a
+  }
+
+  add(chunk: Buffer) {
+    this.hash.update(chunk)
+    this.bytes += chunk.length
+    this.edge = Buffer.from(Buffer.concat([this.edge, chunk.subarray(-4096)]).subarray(-4096))
+    if (!this.reader) return
+    let start = 0
+    for (let end = chunk.indexOf(0x0a); end >= 0; end = chunk.indexOf(0x0a, start)) {
+      if (!this.restGiven) this.give([...this.rest, chunk.subarray(start, end)])
+      this.rest = []
+      this.restGiven = false
+      this.line++
+      start = end + 1
+    }
+    if (start < chunk.length) this.rest.push(Buffer.from(chunk.subarray(start)))
+  }
+
+  /** The end of what the file holds now: a line without its newline counts when it is whole. */
+  end() {
+    if (this.reader && this.rest.length && !this.restGiven && this.rest.at(-1)!.at(-1) === 0x7d) this.restGiven = this.give(this.rest)
+  }
+
+  private give(parts: Buffer[]) {
+    const row = lineOf(parts.length === 1 ? parts[0]! : Buffer.concat(parts), this.line)
+    if (!row?.value || typeof row.value !== 'object') return false
+    this.reader!.line(row)
+    return true
+  }
+}
+
+function readFully(fd: number, into: Buffer, position: number) {
+  for (let done = 0; done < into.length;) {
+    const n = readSync(fd, into, done, into.length - done, position + done)
+    if (!n) throw new Error('file shortened while it was read')
+    done += n
+  }
+}
+
+/** One mebibyte at a time: the most of a followed file that is in memory at once, beside its longest line. */
+const CHUNK = 1 << 20
+
 /**
- * A FileCache that keeps each file's bytes while its device, inode, size and change times are unchanged, least
- * recently used first out past `maxBytes`. The output never depends on it: a changed file is read again.
+ * A FileCache for a process that converts a running run again and again. Whole files are kept while their device, inode, size
+ * and change times are unchanged, least recently used first out past `maxBytes`. A line file is followed instead: only its
+ * new bytes are read, and only what its reader keeps of them is held. The output never depends on the cache.
  */
-export function createFileCache({ maxBytes = 1024 * 1024 * 1024 }: { maxBytes?: number } = {}): FileCache & { heldBytes(): number } {
+export function createFileCache({ maxBytes = 1024 * 1024 * 1024 }: { maxBytes?: number } = {}): Required<FileCache> & { heldBytes(): number } {
   const entries = new Map<string, { key: string; bytes: Buffer; sha256: string }>()
+  const derived = new Map<string, { key: string; value: unknown }>()
+  const followed = new Map<string, Followed>()
   let held = 0
+
+  function follow(abs: string, key: string | null, make: (() => LineReader) | null): Followed {
+    const fd = openSync(abs, 'r')
+    try {
+      const stats = fstatSync(fd), stat = statKey(stats), prior = followed.get(abs)
+      const same = prior && prior.dev === stats.dev && prior.ino === stats.ino && (!make || prior.key === key)
+      if (same && prior.stat === stat) return prior
+      const file = same && prior.bytes < stats.size && prior.continues(fd, stats.size) ? prior : new Followed(stats.dev, stats.ino, key, make?.() ?? null)
+      followed.delete(abs) // A read that fails part way leaves nothing to continue from.
+      const chunk = Buffer.allocUnsafe(Math.min(CHUNK, stats.size - file.bytes))
+      while (file.bytes < stats.size) {
+        const part = chunk.subarray(0, Math.min(chunk.length, stats.size - file.bytes))
+        readFully(fd, part, file.bytes)
+        file.add(part)
+      }
+      return keep(abs, file, stat, stats.mtimeMs)
+    } finally {
+      closeSync(fd)
+    }
+  }
+  function keep(abs: string, file: Followed, stat: string, mtimeMs: number) {
+    file.end()
+    file.stat = stat
+    file.mtimeMs = mtimeMs
+    followed.set(abs, file)
+    return file
+  }
+  /** A finished log kept as `<file>.zst`, one zstd frame of the same bytes with the same time. One that was followed to its end is not read again. */
+  function unpack(abs: string, key: string, make: () => LineReader): Followed {
+    const stats = statSync(`${abs}.zst`), stat = statKey(stats), prior = followed.get(abs)
+    if (prior?.key === key && (prior.stat === stat || Math.abs(prior.mtimeMs - stats.mtimeMs) < 1)) return prior
+    const bytes = zstdDecompressSync(readFileSync(`${abs}.zst`)), file = new Followed(stats.dev, stats.ino, key, make())
+    for (let at = 0; at < bytes.length; at += CHUNK) file.add(bytes.subarray(at, at + CHUNK))
+    return keep(abs, file, stat, stats.mtimeMs)
+  }
+
   return {
     read(abs) {
-      const stats = statSync(abs)
-      const key = `${stats.dev}:${stats.ino}:${stats.size}:${stats.mtimeMs}:${stats.ctimeMs}`
+      const key = statKey(statSync(abs))
       const hit = entries.get(abs)
       entries.delete(abs)
       if (hit?.key === key) {
@@ -226,7 +347,23 @@ export function createFileCache({ maxBytes = 1024 * 1024 * 1024 }: { maxBytes?: 
       }
       return entry
     },
+    digest: (abs) => abs.endsWith('.jsonl') ? follow(abs, null, null).digest() : derive(abs, 'digest', () => hashFile(abs)),
+    derive: (abs, key, make) => derive(abs, key, () => {
+      const bytes = readFileSync(abs)
+      return make({ bytes, sha256: sha(bytes) })
+    }),
+    lines(abs, key, make) {
+      const file = existsSync(abs) ? follow(abs, key, make) : unpack(abs, key, make)
+      return { ...file.digest(), reader: file.reader as ReturnType<typeof make> }
+    },
     heldBytes: () => held,
+  }
+  function derive<T>(abs: string, key: string, make: () => T): T {
+    const stat = `${key}\0${statKey(statSync(abs))}`, hit = derived.get(abs)
+    if (hit?.key === stat) return hit.value as T
+    const value = make()
+    derived.set(abs, { key: stat, value })
+    return value
   }
 }
 
@@ -246,6 +383,53 @@ export function hashFile(abs: string) {
     closeSync(fd)
   }
 }
+/** The first three quarters and the last quarter of `maxText` bytes, or null when the text fits. */
+export function cutText(text: string, maxText: number) {
+  const bytes = Buffer.byteLength(text)
+  if (bytes <= maxText) return null
+  const buffer = Buffer.from(text, 'utf8'), head = Math.floor(maxText * 0.75)
+  return { text: `${utf8Slice(buffer, 0, head)}\n\n…\n\n${utf8Slice(buffer, bytes - (maxText - head), bytes)}`, bytes }
+}
+export const digestOf = (value: Json): FileDigest => {
+  const bytes = Buffer.from(typeof value === 'string' ? value : JSON.stringify(value), 'utf8')
+  return { sha256: sha(bytes), bytes: bytes.length }
+}
+
+/** Reads a stream's lines and lets each go: a body too long to show is cut, and its line's digest says where the rest is. */
+export abstract class CuttingLines implements LineReader {
+  private readonly maxText: number
+  constructor(maxText: number) { this.maxText = maxText }
+  protected abstract take(row: Line, cut: (text: string) => Text): void
+  line(row: Line) {
+    let source: Json
+    this.take(row, (text) => {
+      const shown = cutText(text, this.maxText)
+      return shown ? new Cut(shown.text, shown.bytes, (source ??= { line: row.line, ...digestOf(row.raw) })) : text
+    })
+  }
+}
+
+/** A Sandbox session event stream: the final state of each of its parts. */
+export class PartLines extends CuttingLines {
+  readonly parts: Parts
+  constructor(start: string | undefined, maxText: number) {
+    super(maxText)
+    this.parts = new Parts(start, categoryOf)
+  }
+  protected take(row: Line, cut: (text: string) => Text) { this.parts.add(row.value, { where: { line: row.line } }, cut) }
+}
+
+/** The parts of a saved output's event list, each cut body anchored to its place in that JSON document. */
+export function outputParts(events: Json[], start: string | undefined, maxText: number) {
+  const parts = new Parts(start, categoryOf)
+  for (const [index, event] of events.entries())
+    parts.add(event, { where: { pointer: pointerOf('events', index) } }, (text, path, value) => {
+      const shown = cutText(text, maxText)
+      return shown ? new Cut(shown.text, shown.bytes, { pointer: pointerOf('events', index, ...path), ...digestOf(value) }) : text
+    })
+  return parts
+}
+
 export function utf8Slice(buffer: Buffer, start: number, end: number) {
   // Move boundaries off UTF-8 continuation bytes so no character is split.
   while (start > 0 && start < buffer.length && (buffer[start]! & 0xc0) === 0x80) start++

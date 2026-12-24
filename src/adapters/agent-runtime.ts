@@ -34,16 +34,15 @@
  * paths start with `native:<hex>/`. A clipped body keeps the first three quarters and the last quarter of `maxText` bytes;
  * `detail.clip.sha256` names the source entry holding the full text.
  */
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, statSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
-import { zstdDecompressSync } from 'node:zlib'
 import { recordSchema, type RecordNode } from '../record.js'
 import { anchorId, ID_SCHEME } from '../anchor.js'
 import { bridgeStreams, readBridgeStream, readRootStream, type BridgeStream } from './bridge.js'
 import { nativeFiles, readNative } from './claude.js'
-import { categoryOf, hashFile, utf8Slice, filesUnder, hexOf, isoAt, num, pointerOf, sha, splitLines, str, walk, type Category, type EventSource, type Json, type Line, type Source, type FileCache } from './harness-reader.js'
+import { createFileCache, cutText, digestOf, filesUnder, hashFile, hexOf, isoAt, num, outputParts, PartLines, pointerOf, sha, splitLines, str, walk, type Category, type EventSource, type FileCache, type FileDigest, type Json, type LineReader, type Source } from './harness-reader.js'
 import { nativeStore, readOpenCode, readOpenCodeStore } from './opencode.js'
-import { projectPartEvents, projectPartFrames } from './part-events.js'
+import { projectParts } from './part-events.js'
 import { assembleRecord, type AssemblyOptions } from './harness-sessions.js'
 import { piSessions, readPi, type PiSession } from './pi.js'
 
@@ -193,6 +192,7 @@ export class Ingest {
   readonly nodes = new Map<string, NodeDraft>()
   readonly fileCache = new Map<string, FileEntry>()
   nativeIndexCache: Map<string, Json> | undefined
+  readonly files: FileCache
   rootId: string
   order = 0
   format = 'other'
@@ -210,6 +210,7 @@ export class Ingest {
     this.runId = options.runId ?? fromManifest ?? basename(runDir.replace(/\/+$/, ''))
     this.runIdBasis = options.runId ? 'option' : fromManifest ? 'manifest' : 'directory'
     this.rootId = this.runId
+    this.files = options.files ?? createFileCache()
     for (const file of options.manifest?.files ?? []) this.manifestFiles.set(file.path, file)
   }
 
@@ -222,23 +223,38 @@ export class Ingest {
   file(rel: string, abs = join(this.runDir, rel)) {
     const cached = this.fileCache.get(abs)
     if (cached) return cached
-    const read = this.options.files?.read(abs)
-    const bytes = read?.bytes ?? readFileSync(abs)
+    const { bytes, sha256 } = this.files.read(abs)
     let text: string | undefined
     // Line files are read through splitLines(bytes); only a JSON document or a page is decoded whole.
-    const entry: FileEntry = { bytes, sha256: read?.sha256 ?? sha(bytes), get text() { return (text ??= bytes.toString('utf8')) } }
-    const listed = this.manifestFiles.get(this.sourcePath(rel))
-    if (listed && hexOf(listed.sha256) !== entry.sha256) throw new SnapshotMismatchError(`${rel} does not match its snapshot manifest`)
+    const entry: FileEntry = { bytes, sha256, get text() { return (text ??= bytes.toString('utf8')) } }
+    this.checkListed(rel, sha256)
     this.fileCache.set(abs, entry)
     return entry
+  }
+  private checkListed(rel: string, sha256: string) {
+    const listed = this.manifestFiles.get(this.sourcePath(rel))
+    if (listed && hexOf(listed.sha256) !== sha256) throw new SnapshotMismatchError(`${rel} does not match its snapshot manifest`)
+  }
+  /** A line file through the reader `make` returns: a run read again and again gives that reader only what the file gained. */
+  lines<T extends LineReader>(rel: string, key: string, make: () => T): FileDigest & { reader: T } {
+    const abs = join(this.runDir, rel)
+    if (this.files.lines) {
+      const read = this.files.lines(abs, `${this.maxText}\0${key}`, make)
+      this.checkListed(rel, read.sha256)
+      return read
+    }
+    const entry = this.file(rel), reader = make()
+    for (const row of splitLines(entry.bytes)) if (row.value && typeof row.value === 'object') reader.line(row)
+    return { sha256: entry.sha256, bytes: entry.bytes.length, reader }
   }
   /** A file's digest without holding it: the manifest's, or a streamed hash. */
   digestOnly(rel: string, abs = join(this.runDir, rel)): { sha256: string; bytes: number } | null {
     const listed = this.manifestFiles.get(this.sourcePath(rel))
     if (listed) return { sha256: hexOf(listed.sha256)!, bytes: listed.bytes }
     try {
-      const read = this.options.files?.read(abs)
-      return read ? { sha256: read.sha256, bytes: read.bytes.length } : hashFile(abs)
+      if (this.files.digest) return this.files.digest(abs)
+      const { sha256, bytes } = this.files.read(abs)
+      return { sha256, bytes: bytes.length }
     } catch {
       return null
     }
@@ -261,23 +277,18 @@ export class Ingest {
     if (digest) this.addSource({ path: rel, ...digest })
   }
   lineSource(rel: string, line: number, raw: string) {
-    const bytes = Buffer.from(raw, 'utf8')
-    return this.addSource({ path: rel, line, sha256: sha(bytes), bytes: bytes.length })
+    return this.addSource({ path: rel, line, ...digestOf(raw) })
   }
   pointerSource(rel: string, pointer: string, value: Json, label?: string) {
-    const bytes = Buffer.from(typeof value === 'string' ? value : JSON.stringify(value), 'utf8')
-    return this.addSource({ path: rel, pointer, sha256: sha(bytes), bytes: bytes.length, ...(label ? { label } : {}) })
+    return this.addSource({ path: rel, pointer, ...digestOf(value), ...(label ? { label } : {}) })
   }
 
   /** Clip `text` to maxText bytes; `full` registers the source entry that holds the original. */
   clip(text: string, full: (() => Source | null) | null) {
-    const buffer = Buffer.from(text, 'utf8')
-    if (buffer.length <= this.maxText) return { text, clip: undefined }
-    const head = Math.floor(this.maxText * 0.75)
-    const tail = this.maxText - head
-    const shown = `${utf8Slice(buffer, 0, head)}\n\n…\n\n${utf8Slice(buffer, buffer.length - tail, buffer.length)}`
+    const shown = cutText(text, this.maxText)
+    if (!shown) return { text, clip: undefined }
     const source = full?.() ?? null
-    return { text: shown, clip: { bytes: buffer.length, sha256: source?.sha256 ?? null } }
+    return { text: shown.text, clip: { bytes: shown.bytes, sha256: source?.sha256 ?? null } }
   }
   /** `{ [key]: text }` clipped as clip() does, with the clip when it was cut: spread into an event's detail. */
   shown(key: string, text: string, full: (() => Source | null) | null) {
@@ -353,6 +364,25 @@ export class Ingest {
     } catch {
       return null
     }
+  }
+
+  /** A finished agent's saved output, as its parts. The output never changes, so a running run parses it once. */
+  output(ref: string, start: string | undefined) {
+    const hex = hexOf(ref)
+    if (!hex) return null
+    const rel = `blobs/sha256-${hex}.json`, abs = join(this.runDir, rel)
+    if (!existsSync(abs)) return null
+    const make = ({ bytes, sha256 }: { bytes: Buffer; sha256: string }) => {
+      this.checkListed(rel, sha256)
+      let value: Json
+      try {
+        value = JSON.parse(bytes.toString('utf8'))
+      } catch {
+        return null
+      }
+      return Array.isArray(value?.events) ? { rel, sha256, bytes: bytes.length, parts: outputParts(value.events, start, this.maxText) } : null
+    }
+    return this.files.derive ? this.files.derive(abs, `parts\0${this.maxText}\0${start ?? ''}`, make) : make(this.files.read(abs))
   }
 
   // ----- run input -----
@@ -532,7 +562,7 @@ export class Ingest {
     const abs = join(this.runDir, NATIVE_INDEX)
     if (existsSync(abs)) {
       this.listSource(NATIVE_INDEX)
-      for (const row of splitLines(this.options.files?.read(abs).bytes ?? readFileSync(abs))) {
+      for (const row of splitLines(this.files.read(abs).bytes)) {
         const entry = row.value
         if (entry?.schema !== 'disco.native-capture.v1' || typeof entry.nodeId !== 'string') continue
         const held = latest.get(entry.nodeId)
@@ -565,16 +595,10 @@ export class Ingest {
     const dir = `${LIVE_STREAM}/${encodeURIComponent(node.id)}`
     let produced = 0
     for (const rel of this.liveStreamFiles(dir)) {
-      const entry = this.file(rel)
-      if (!this.claim(entry.sha256, node.id, rel)) continue
-      this.fileSource(rel)
-      const ingest = this
-      function* frames() {
-        for (const row of splitLines(entry.bytes)) if (row.value && typeof row.value === 'object') yield {
-          event: row.value, where: () => ({ line: row.line }), full: () => ingest.lineSource(rel, row.line, row.raw),
-        }
-      }
-      produced += projectPartFrames(this, node, rel, entry, frames(), categoryOf)
+      const { reader, ...digest } = this.lines(rel, `parts\0${node.start ?? ''}`, () => new PartLines(node.start, this.maxText))
+      if (!this.claim(digest.sha256, node.id, rel)) continue
+      this.addSource({ path: rel, ...digest })
+      produced += projectParts(this, node, rel, digest, reader.parts)
     }
     if (!produced) return false
     node.capture = { channel: 'live', status: 'lossy', reason }
@@ -590,28 +614,20 @@ export class Ingest {
     return names.flatMap((rel) => {
       if (rel.endsWith('.jsonl')) return [rel]
       if (!rel.endsWith('.jsonl.zst') || present.has(rel.slice(0, -4))) return []
-      const plain = rel.slice(0, -4), abs = join(this.runDir, plain)
-      if (!this.fileCache.has(abs)) {
-        const bytes = zstdDecompressSync(this.file(rel).bytes)
-        let text: string | undefined
-        this.fileCache.set(abs, { bytes, sha256: sha(bytes), get text() { return (text ??= bytes.toString('utf8')) } })
-      }
+      const plain = rel.slice(0, -4)
       return [plain]
     })
   }
 
   // ----- channel 4: output blob parts -----
   readParts(node: NodeDraft) {
-    const blobs = node.outRefs.map((ref) => this.blob(ref)).filter((blob): blob is { rel: string; value: Json } => Array.isArray(blob?.value?.events))
-    if (!blobs.length) return false
     let produced = 0
-    for (const blob of blobs) {
-      const entry = this.fileSource(blob.rel)
-      if (!this.claim(entry.sha256, node.id, blob.rel)) continue
-      produced += projectPartEvents(this, node, blob.rel, entry, blob.value.events, {
-        where: (index) => ({ pointer: pointerOf('events', index) }),
-        full: (index, path, value) => this.pointerSource(blob.rel, pointerOf('events', index, ...path), value),
-      }, categoryOf)
+    for (const ref of node.outRefs) {
+      const output = this.output(ref, node.start)
+      if (!output) continue
+      const { rel, parts, ...digest } = output
+      this.addSource({ path: rel, ...digest })
+      if (this.claim(digest.sha256, node.id, rel)) produced += projectParts(this, node, rel, digest, parts)
     }
     if (!produced) return false
     node.capture = { channel: 'part', status: 'lossy', reason: 'output-parts-final-state' }
