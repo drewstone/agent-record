@@ -7,7 +7,10 @@ export async function readPublication(id: string, signal?: AbortSignal): Promise
   const key = `examples/react/public/records/${id}.json` as keyof typeof sources.sha256
   const expected = sources.sha256[key]
   if (!publicationIds.includes(id) || !expected) throw new Error(`Unknown retained publication: ${id}`)
-  const response = await fetch(`https://raw.githubusercontent.com/drewstone/drewstone.github.io/${sources.upstreamBlogRevision}/public/research/records/${id}.json`, { signal })
+  const read = (repository: string) => fetch(`https://${repository}/public/research/records/${id}.json`, { signal })
+  let response = await read(`raw.githubusercontent.com/drewstone/drewstone.github.io/${sources.upstreamBlogRevision}`)
+  // The digest below decides what is accepted, so a second host may answer when the first cannot.
+  if (!response.ok) response = await read(`cdn.jsdelivr.net/gh/drewstone/drewstone.github.io@${sources.upstreamBlogRevision}`)
   if (!response.ok) throw new Error(`Could not read retained publication ${id}: HTTP ${response.status}`)
   const bytes = new Uint8Array(await response.arrayBuffer())
   const digest = [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map(value => value.toString(16).padStart(2, '0')).join('')
