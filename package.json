@@ -1,6 +1,6 @@
 {
   "name": "@drewstone/agent-record",
-  "version": "4.0.8",
+  "version": "4.0.9",
   "description": "Validated agent records, research reports, harness adapters, ingest and standalone report exports.",
   "type": "module",
   "license": "MIT",
@@ -81,7 +81,7 @@
     "ingest": "node tools/ingest.mjs"
   },
   "peerDependencies": {
-    "@tangle-network/sandbox-ui": "^11.0.43 || ^12.0.0",
+    "@tangle-network/sandbox-ui": "^11.0.43 || ^12.0.0 || ^13.0.0",
     "react": ">=18.3.0 <20",
     "react-dom": ">=18.3.0 <20"
   },
